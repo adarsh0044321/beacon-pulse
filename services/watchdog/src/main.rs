@@ -133,6 +133,33 @@ fn reg_read_dword(name: &str) -> Option<u32> {
     }
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn OpenProcess(
+        dwDesiredAccess: u32,
+        bInheritHandle: i32,
+        dwProcessId: u32,
+    ) -> *mut std::ffi::c_void;
+    fn GetExitCodeProcess(hProcess: *mut std::ffi::c_void, lpExitCode: *mut u32) -> i32;
+    fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+}
+
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const STILL_ACTIVE: u32 = 259;
+
+fn is_process_alive(pid: u32) -> bool {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut exit_code = 0u32;
+        let res = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        res != 0 && exit_code == STILL_ACTIVE
+    }
+}
+
 fn main() {
     // ── Single-instance guard ──────────────────────────────────────────────
     #[cfg(windows)]
@@ -150,21 +177,56 @@ fn main() {
         h
     };
 
+    let args: Vec<String> = std::env::args().collect();
+    let parent_pid: Option<u32> = args.get(1).and_then(|s| s.parse().ok());
+    let target_bin = args
+        .get(2)
+        .cloned()
+        .unwrap_or_else(|| "beacon.exe".to_string());
+    let is_player = target_bin.contains("player") || target_bin.contains("pulse");
+
     let log_path = log_file_path();
     let _ = std::fs::create_dir_all(log_path.parent().unwrap());
-    log(&log_path, "Watchdog starting");
+    log(
+        &log_path,
+        &format!("Watchdog starting for target: {}", target_bin),
+    );
 
-    // Kill any stale beacon.exe bg-service instances before we start
-    kill_stale_hosts(&log_path);
+    if let Some(ppid) = parent_pid {
+        let log_path_clone = log_path.clone();
+        let target_bin_clone = target_bin.clone();
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_secs(3));
+                if !is_process_alive(ppid) {
+                    log(
+                        &log_path_clone,
+                        "Parent process is dead — shutting down service and watchdog",
+                    );
+
+                    // Terminate the child processes
+                    let _ = Command::new("taskkill")
+                        .args(["/F", "/IM", &target_bin_clone])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output();
+
+                    std::process::exit(0);
+                }
+            }
+        });
+    }
+
+    // Kill any stale target_bin bg-service instances before we start
+    kill_stale_hosts(&log_path, &target_bin);
 
     // Small boot delay to let Windows settle
     thread::sleep(Duration::from_secs(5));
 
-    let host_exe = host_exe_path();
+    let host_exe = host_exe_path(&target_bin);
     if !host_exe.exists() {
         log(
             &log_path,
-            &format!("ERROR: beacon.exe not found at {}", host_exe.display()),
+            &format!("ERROR: {} not found at {}", target_bin, host_exe.display()),
         );
         return;
     }
@@ -172,43 +234,52 @@ fn main() {
     let mut backoff_ms = RESTART_DELAY_MS;
 
     loop {
-        // Read last shared window from registry
-        let window_proc = match reg_read_string("LastWindowProcess") {
-            Some(p) if !p.is_empty() => p,
-            _ => {
-                log(
-                    &log_path,
-                    "No LastWindowProcess in registry — waiting 10s and retrying",
-                );
-                thread::sleep(Duration::from_secs(10));
-                continue;
-            }
-        };
-
-        let unattended = reg_read_dword("Unattended").unwrap_or(0) == 1;
-
-        // Build command: lanshare-host.exe host --bg-service --window <process>
         let mut cmd = Command::new(&host_exe);
-        cmd.arg("host");
-        cmd.arg("--bg-service");
-        cmd.arg("--window");
-        cmd.arg(&window_proc);
         cmd.creation_flags(CREATE_NO_WINDOW);
 
-        log(
-            &log_path,
-            &format!(
-                "Launching host: --bg-service --window \"{}\" (unattended={})",
-                window_proc, unattended
-            ),
-        );
+        if is_player {
+            cmd.arg("service");
+            log(
+                &log_path,
+                &format!("Launching player service: {}", target_bin),
+            );
+        } else {
+            // Read last shared window from registry for Host
+            let window_proc = match reg_read_string("LastWindowProcess") {
+                Some(p) if !p.is_empty() => Some(p),
+                _ => None,
+            };
+
+            let unattended = reg_read_dword("Unattended").unwrap_or(0) == 1;
+
+            if let Some(proc) = window_proc {
+                cmd.arg("host");
+                cmd.arg("--bg-service");
+                cmd.arg("--window");
+                cmd.arg(&proc);
+
+                log(
+                    &log_path,
+                    &format!(
+                        "Launching host: --bg-service --window \"{}\" (unattended={})",
+                        proc, unattended
+                    ),
+                );
+            } else {
+                cmd.arg("bg-service");
+                log(
+                    &log_path,
+                    "No LastWindowProcess in registry — launching bg-service in idle mode",
+                );
+            }
+        }
 
         let start = Instant::now();
 
         let mut child: Child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                log(&log_path, &format!("Failed to spawn host: {}", e));
+                log(&log_path, &format!("Failed to spawn target: {}", e));
                 thread::sleep(Duration::from_millis(backoff_ms));
                 continue;
             }
@@ -220,7 +291,7 @@ fn main() {
                 let code = status.code().unwrap_or(-1);
                 log(
                     &log_path,
-                    &format!("Host exited: code {} (uptime {}s)", code, uptime),
+                    &format!("Target exited: code {} (uptime {}s)", code, uptime),
                 );
 
                 // Exit code 0 = graceful user shutdown → watchdog exits too
@@ -256,16 +327,16 @@ fn main() {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// Kill any existing beacon.exe processes so we start fresh.
-fn kill_stale_hosts(log_path: &PathBuf) {
+/// Kill any existing target processes so we start fresh.
+fn kill_stale_hosts(log_path: &PathBuf, target_bin: &str) {
     let result = Command::new("taskkill")
-        .args(["/F", "/IM", "beacon.exe"])
+        .args(["/F", "/IM", target_bin])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
     match result {
         Ok(out) => {
             if out.status.success() {
-                log(log_path, "Killed stale beacon.exe processes");
+                log(log_path, &format!("Killed stale {} processes", target_bin));
                 thread::sleep(Duration::from_secs(1));
             }
         }
@@ -273,11 +344,11 @@ fn kill_stale_hosts(log_path: &PathBuf) {
     }
 }
 
-/// Path to beacon.exe — always in the same directory as the watchdog.
-fn host_exe_path() -> PathBuf {
+/// Path to the target executable — always in the same directory as the watchdog.
+fn host_exe_path(target_bin: &str) -> PathBuf {
     let mut p = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
     p.pop();
-    p.push("beacon.exe");
+    p.push(target_bin);
     p
 }
 

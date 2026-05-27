@@ -146,12 +146,18 @@ mod codec_api {
     /// Number of B-frames (0 = low latency)
     pub const CODECAPI_AVEncMPVDefaultBPictureCount: GUID =
         GUID::from_u128(0x8d390aac_dc5c_4200_b57f_814d04babab2);
-    /// Encoding quality vs speed: 1 = real-time
+    /// Encoding quality vs speed: 100 = max quality
     pub const CODECAPI_AVEncCommonQuality: GUID =
         GUID::from_u128(0xfcbfbe16_2b64_4b4a_9b13_ce5a07f7c359);
     /// Low-latency mode hint (BOOL)
     pub const CODECAPI_AVLowLatencyMode: GUID =
         GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
+    /// Max number of reference frames for inter-frame prediction
+    pub const CODECAPI_AVEncVideoMaxNumRefFrame: GUID =
+        GUID::from_u128(0x964829ed_94f9_43b4_b74d_ef40944b69a0);
+    /// Peak (max) bitrate in bits/sec — used with VBR rate control
+    pub const CODECAPI_AVEncCommonMaxBitRate: GUID =
+        GUID::from_u128(0x9651eae4_39b9_4ebf_8508_01993dc96d51);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -166,6 +172,7 @@ struct MfInner {
     name: String,
     frame_count: u64,
     force_keyframe: bool,
+    device_manager: Option<windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager>,
 }
 
 #[cfg(windows)]
@@ -197,7 +204,7 @@ impl MfHardwareEncoder {
                 vendor = ?best.vendor, name = %best.name,
                 width = config.width, height = config.height,
                 fps = config.fps, bitrate_kbps = config.bitrate_bps / 1000,
-                "MF hardware encoder initialised (low-latency CBR mode)"
+                "MF hardware encoder initialised (Quality VBR High Profile mode)"
             );
 
             // Update hw_encoder_active metric
@@ -218,6 +225,7 @@ impl MfHardwareEncoder {
                     name: best.name.clone(),
                     frame_count: 0,
                     force_keyframe: true,
+                    device_manager: None,
                 },
             })
         }
@@ -265,16 +273,32 @@ impl MfHardwareEncoder {
         };
 
         unsafe {
-            // CBR rate control (mode = 0)
-            let _ = codec_api.SetValue(
+            // Quality VBR rate control (mode = 3) — allows encoder to overshoot
+            // on complex frames (text/UI) for better perceived sharpness.
+            // Falls back to CBR if the driver rejects VBR.
+            let vbr_result = codec_api.SetValue(
                 &codec_api::CODECAPI_AVEncCommonRateControlMode,
-                &VARIANT::from(0u32),
+                &VARIANT::from(3u32),
             );
+            if vbr_result.is_err() {
+                warn!("Quality VBR not supported — falling back to CBR");
+                let _ = codec_api.SetValue(
+                    &codec_api::CODECAPI_AVEncCommonRateControlMode,
+                    &VARIANT::from(0u32),
+                );
+            }
 
-            // Mean bitrate
+            // Mean (target) bitrate
             let _ = codec_api.SetValue(
                 &codec_api::CODECAPI_AVEncCommonMeanBitRate,
                 &VARIANT::from(config.bitrate_bps),
+            );
+
+            // Peak bitrate = 1.5× target — headroom for complex frames
+            let peak_bps = (config.bitrate_bps as u64 * 3 / 2).min(u32::MAX as u64) as u32;
+            let _ = codec_api.SetValue(
+                &codec_api::CODECAPI_AVEncCommonMaxBitRate,
+                &VARIANT::from(peak_bps),
             );
 
             // Zero B-frames for lowest latency
@@ -283,10 +307,23 @@ impl MfHardwareEncoder {
                 &VARIANT::from(0u32),
             );
 
+            // Max quality preset (100 = encoder spends maximum effort)
+            let _ = codec_api.SetValue(
+                &codec_api::CODECAPI_AVEncCommonQuality,
+                &VARIANT::from(100u32),
+            );
+
+            // 4 reference frames — much better inter-frame prediction for
+            // screen content where large areas remain static between frames.
+            let _ = codec_api.SetValue(
+                &codec_api::CODECAPI_AVEncVideoMaxNumRefFrame,
+                &VARIANT::from(4u32),
+            );
+
             // Low-latency mode
             let _ = codec_api.SetValue(&codec_api::CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
         }
-        debug!("ICodecAPI: CBR low-latency mode configured");
+        debug!("ICodecAPI: Quality VBR low-latency mode configured (High Profile)");
     }
 
     // ── Phase 3: Dynamic bitrate via ICodecAPI ──────────────────────────────
@@ -322,7 +359,7 @@ impl MfHardwareEncoder {
             MFSTARTUP_NOSOCKET, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
             MFT_ENUM_FLAG_SORTANDFILTER, MFT_REGISTER_TYPE_INFO, MF_MT_AVG_BITRATE,
             MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-            MF_MT_SUBTYPE, MF_VERSION,
+            MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_VERSION,
         };
 
         unsafe {
@@ -364,6 +401,10 @@ impl MfHardwareEncoder {
             out_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(config.fps, 1))?;
             out_mt.SetUINT32(&MF_MT_AVG_BITRATE, config.bitrate_bps)?;
             out_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            // High Profile (100) — enables CABAC entropy coding (10-15% better
+            // compression), 8×8 DCT transform, and better quality at same bitrate.
+            // OpenH264 decoder supports High Profile — no compatibility issue.
+            out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, 100)?;
             transform
                 .SetOutputType(0, &out_mt, 0)
                 .context("SetOutputType")?;
@@ -468,7 +509,7 @@ impl MfHardwareEncoder {
     /// surface buffers from `push_frame_from_texture`.
     #[cfg(windows)]
     pub fn set_dxgi_device_manager(
-        &self,
+        &mut self,
         mgr: &windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager,
     ) -> Result<()> {
         use windows::core::Interface;
@@ -480,7 +521,39 @@ impl MfHardwareEncoder {
                 .transform
                 .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, ptr)?;
         }
+        self.inner.device_manager = Some(mgr.clone());
         debug!("MF encoder: DXGI device manager set — GPU surface input enabled");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn reinit(&mut self) -> Result<()> {
+        let best = HwEncoderInfo {
+            vendor: self.inner.vendor.clone(),
+            name: self.inner.name.clone(),
+        };
+        let transform = Self::activate_transform(&self.inner.config, &best)?;
+        Self::configure_low_latency(&transform, &self.inner.config);
+
+        if let Some(ref mgr) = self.inner.device_manager {
+            use windows::core::Interface;
+            use windows::Win32::Media::MediaFoundation::MFT_MESSAGE_SET_D3D_MANAGER;
+            let unk: windows::core::IUnknown = mgr.cast()?;
+            let ptr = unk.as_raw() as usize;
+            unsafe {
+                transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, ptr)?;
+            }
+            debug!("MF encoder reinit: DXGI device manager re-registered");
+        }
+
+        self.inner.transform = transform;
+        self.inner.frame_count = 0;
+        self.inner.force_keyframe = true;
+        info!(
+            width = self.inner.config.width,
+            height = self.inner.config.height,
+            "MF hardware encoder reinitialised due to dimension change"
+        );
         Ok(())
     }
 
@@ -504,6 +577,17 @@ impl MfHardwareEncoder {
             IMFMediaBuffer, MFCreateDXGISurfaceBuffer, MFCreateSample,
             MFSampleExtension_CleanPoint, MFT_OUTPUT_DATA_BUFFER, MF_E_TRANSFORM_NEED_MORE_INPUT,
         };
+
+        let mut desc = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
+        unsafe { tex.GetDesc(&mut desc) };
+        let width = desc.Width;
+        let height = desc.Height;
+
+        if width != self.inner.config.width || height != self.inner.config.height {
+            self.inner.config.width = width;
+            self.inner.config.height = height;
+            self.reinit()?;
+        }
 
         let inner = &mut self.inner;
         let w = inner.config.width;
@@ -583,11 +667,24 @@ impl VideoEncoder for MfHardwareEncoder {
         height: u32,
         ts: u64,
     ) -> Result<Option<EncodedPacket>> {
-        let nv12 = yuv::bgra_to_nv12(bgra, width, height);
         #[cfg(windows)]
-        return self.push_frame(&nv12, ts);
+        {
+            if width != self.inner.config.width || height != self.inner.config.height {
+                self.inner.config.width = width;
+                self.inner.config.height = height;
+                self.reinit()?;
+            }
+            let nv12 = yuv::bgra_to_nv12(bgra, width, height);
+            return self.push_frame(&nv12, ts);
+        }
         #[cfg(not(windows))]
-        Err(anyhow!("Hardware encoding is Windows-only"))
+        {
+            let _ = bgra;
+            let _ = width;
+            let _ = height;
+            let _ = ts;
+            Err(anyhow!("Hardware encoding is Windows-only"))
+        }
     }
 
     fn request_keyframe(&mut self) {
