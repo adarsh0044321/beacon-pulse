@@ -1,10 +1,9 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { ArrowLeft, RefreshCw, Wifi, WifiOff, Maximize2, Minimize2, Activity, Settings as SettingsIcon, Play, Terminal, Users } from 'lucide-react';
+import { ArrowLeft, RefreshCw, Wifi, WifiOff, Maximize2, Minimize2, Activity, Settings as SettingsIcon, Play, Terminal, Users, Trash2, History, Cpu } from 'lucide-react';
 import type { Page } from '../App';
 import { useSessionStore, type DiscoveredHost } from '../store/sessionStore';
 import { useToastStore } from '../store/toastStore';
-import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { invoke, listen } from '../store/ipc';
 import { DebugOverlay } from '../components/DebugOverlay';
 
 interface ClientProps { onNavigate: (p: Page) => void; }
@@ -254,6 +253,8 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
     discoveredHosts, hostsLoading, discoverHosts,
     connectedHost, connectToHost, disconnectFromHost,
     stats: sessionStats,
+    hostProcesses, processesLoading, fetchHostProcesses,
+    killHostProcess, setHostProcesses,
   } = useSessionStore();
 
   const { addToast } = useToastStore();
@@ -262,7 +263,7 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
   const { feedChunk, closeDecoder, stats: decodeStats, error: decodeError } =
     useWebCodecsDecoder(canvasRef as React.RefObject<HTMLCanvasElement>);
 
-  const [tab, setTab] = useState<'join' | 'stream' | 'performance' | 'logs'>('join');
+  const [tab, setTab] = useState<'join' | 'stream' | 'performance' | 'logs' | 'remote_manager'>('join');
   const [pairingInput, setPairingInput] = useState('');
   const [connectingHost, setConnectingHost] = useState<DiscoveredHost | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -277,6 +278,22 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
   const [wolStatus, setWolStatus] = useState('');
   const pressedKeysRef = useRef<Map<string, { keyCode: number; scan: number; extended: boolean }>>(new Map());
   const [packetLossPct, setPacketLossPct] = useState(0);
+  const [recentConnections, setRecentConnections] = useState<DiscoveredHost[]>([]);
+  const [scalingMode, setScalingMode] = useState<'fit' | 'stretch' | 'original'>('fit');
+  const [processSearch, setProcessSearch] = useState('');
+  const [killConfirmPid, setKillConfirmPid] = useState<number | null>(null);
+  const [killConfirmName, setKillConfirmName] = useState('');
+
+  // Load recent connections on load/tab switch
+  useEffect(() => {
+    const loadRecent = () => {
+      const recentStr = localStorage.getItem('lanshare_recent_connections') || '[]';
+      try {
+        setRecentConnections(JSON.parse(recentStr));
+      } catch {}
+    };
+    loadRecent();
+  }, [tab, streamConnected]);
 
   // Real-time client logs state
   const [logs, setLogs] = useState<string[]>([]);
@@ -344,6 +361,20 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
       setTab('stream');
       setError(null);
       addToast('Stream Connected', 'Established direct connection with remote host.', 'success');
+
+      // Save to recent connections
+      const { connectedHost } = useSessionStore.getState();
+      if (connectedHost) {
+        const recentStr = localStorage.getItem('lanshare_recent_connections') || '[]';
+        let recent: DiscoveredHost[] = [];
+        try {
+          recent = JSON.parse(recentStr);
+        } catch {}
+        recent = recent.filter(h => h.address !== connectedHost.address || h.port !== connectedHost.port);
+        recent.unshift(connectedHost);
+        recent = recent.slice(0, 5);
+        localStorage.setItem('lanshare_recent_connections', JSON.stringify(recent));
+      }
     });
 
     const unlistenDisconnected = listen<{ reason: string }>('stream_disconnected', () => {
@@ -406,6 +437,14 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
       logsEndRef.current.scrollIntoView({ behavior: 'smooth' });
     }
   }, [logs]);
+
+  // Poll host processes when on remote manager tab
+  useEffect(() => {
+    if (tab !== 'remote_manager' || !streamConnected) return;
+    fetchHostProcesses();
+    const iv = setInterval(fetchHostProcesses, 5000);
+    return () => clearInterval(iv);
+  }, [fetchHostProcesses, tab, streamConnected]);
 
   // Accumulate performance history
   useEffect(() => {
@@ -488,6 +527,29 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
     const videoHeight = canvas.height;
     if (videoWidth === 0 || videoHeight === 0) return null;
 
+    if (scalingMode === 'stretch') {
+      const xCanvas = e.clientX - rect.left;
+      const yCanvas = e.clientY - rect.top;
+      return {
+        x: xCanvas,
+        y: yCanvas,
+        w: Math.round(rect.width),
+        h: Math.round(rect.height),
+      };
+    }
+
+    if (scalingMode === 'original') {
+      const xCanvas = e.clientX - rect.left;
+      const yCanvas = e.clientY - rect.top;
+      return {
+        x: xCanvas,
+        y: yCanvas,
+        w: videoWidth,
+        h: videoHeight,
+      };
+    }
+
+    // Default: 'fit' (contain)
     const videoRatio = videoWidth / videoHeight;
     const displayRatio = rect.width / rect.height;
 
@@ -733,8 +795,13 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
         
         const bytes = new Uint8Array(arrayBuffer);
         let binary = '';
-        for (let i = 0; i < bytes.byteLength; i++) {
-          binary += String.fromCharCode(bytes[i]);
+        const len = bytes.byteLength;
+        const subChunkSize = 8192;
+        for (let i = 0; i < len; i += subChunkSize) {
+          binary += String.fromCharCode.apply(
+            null,
+            bytes.subarray(i, i + subChunkSize) as unknown as number[]
+          );
         }
         const base64Data = btoa(binary);
         
@@ -817,6 +884,15 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
             <span>Performance</span>
           </div>
 
+          <div 
+            className={`sidebar-item ${tab === 'remote_manager' ? 'active' : ''} ${!streamConnected ? 'disabled' : ''}`}
+            onClick={() => streamConnected && setTab('remote_manager')}
+            style={{ opacity: streamConnected ? 1 : 0.45, cursor: streamConnected ? 'pointer' : 'not-allowed' }}
+          >
+            <Cpu size={16} />
+            <span>Remote Manager</span>
+          </div>
+
           <div className={`sidebar-item ${tab === 'logs' ? 'active' : ''}`} onClick={() => setTab('logs')}>
             <Terminal size={16} />
             <span>System Logs</span>
@@ -840,7 +916,7 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
       <div className="main-content">
         <div className="page-header">
           <h2 style={{ textTransform: 'capitalize' }}>
-            {tab === 'join' ? 'Connect to Stream' : tab === 'stream' ? 'Video Stream HUD' : tab === 'performance' ? 'Decoding Latency Graph' : 'System Logs'}
+            {tab === 'join' ? 'Connect to Stream' : tab === 'stream' ? 'Video Stream HUD' : tab === 'performance' ? 'Decoding Latency Graph' : tab === 'remote_manager' ? 'Remote Task Manager' : 'System Logs'}
           </h2>
           {streamConnected && (
             <div className="badge badge-active" style={{ marginLeft: 'auto' }}>
@@ -896,6 +972,52 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
                       </button>
                     </div>
                   ))}
+                </div>
+              )}
+
+              {/* Recent Connections */}
+              {recentConnections.length > 0 && (
+                <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <History size={16} style={{ color: 'var(--accent-purple)' }} />
+                    <h3>Recent Connections</h3>
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                    {recentConnections.map(host => (
+                      <div key={`${host.address}:${host.port}`} className="device-card">
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                          <Wifi size={18} style={{ color: 'var(--text-muted)' }} />
+                          <div>
+                            <div style={{ fontWeight: 600, fontSize: '0.9rem', color: '#fff' }}>{host.name}</div>
+                            <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                              IP Target: {host.address}:{host.port}
+                            </div>
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: '8px' }}>
+                          <button
+                            id={`btn-connect-recent-${host.address.replace(/\./g, '-')}`}
+                            className="btn btn-primary btn-sm"
+                            onClick={() => handleConnect(host)}
+                            disabled={connectingHost?.address === host.address}
+                          >
+                            {connectingHost?.address === host.address ? <div className="spinner" /> : 'Connect'}
+                          </button>
+                          <button
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => {
+                              const updated = recentConnections.filter(h => h.address !== host.address || h.port !== host.port);
+                              localStorage.setItem('lanshare_recent_connections', JSON.stringify(updated));
+                              setRecentConnections(updated);
+                            }}
+                            style={{ color: 'var(--danger)' }}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
 
@@ -955,13 +1077,19 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
 
           {/* TAB 2: Active Stream Canvas Render */}
           {tab === 'stream' && streamConnected && (
-            <div style={{ width: '100%', height: 'calc(100vh - 120px)', background: '#000', position: 'relative', overflow: 'hidden' }}>
+            <div style={{ width: '100%', height: 'calc(100vh - 120px)', background: '#000', position: 'relative', overflow: scalingMode === 'original' ? 'auto' : 'hidden' }}>
               
               {/* HTML5 Video Decoder Canvas */}
               <canvas
                 ref={canvasRef}
                 id="stream-canvas"
-                style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block', cursor: cursorShape }}
+                style={{
+                  width: scalingMode === 'original' ? `${canvasRef.current?.width || 1920}px` : '100%',
+                  height: scalingMode === 'original' ? `${canvasRef.current?.height || 1080}px` : '100%',
+                  objectFit: scalingMode === 'fit' ? 'contain' : scalingMode === 'stretch' ? 'fill' : 'none',
+                  display: 'block',
+                  cursor: cursorShape
+                }}
                 onMouseMove={handleMouseMove}
                 onMouseDown={(e) => handleMouseButton(e, true)}
                 onMouseUp={(e) => handleMouseButton(e, false)}
@@ -1019,12 +1147,34 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
 
                 {/* HUD controls (clickable) */}
                 <div style={{
-                  display: 'flex', gap: '10px', pointerEvents: 'auto'
+                  display: 'flex', gap: '10px', alignItems: 'center', pointerEvents: 'auto'
                 }}>
+                  {/* Scaling Mode Selector */}
+                  <div style={{
+                    display: 'flex', background: 'rgba(10, 8, 20, 0.7)', borderRadius: 'var(--radius-sm)',
+                    border: '1px solid var(--border)', backdropFilter: 'var(--glass-blur)', overflow: 'hidden',
+                    height: '32px', alignItems: 'center'
+                  }}>
+                    {(['fit', 'stretch', 'original'] as const).map(mode => (
+                      <button
+                        key={mode}
+                        className={`btn ${scalingMode === mode ? 'btn-primary' : 'btn-ghost'}`}
+                        onClick={() => setScalingMode(mode)}
+                        style={{
+                          textTransform: 'capitalize', padding: '0 8px', fontSize: '0.72rem',
+                          borderRadius: 0, border: 'none', height: '100%', minHeight: 'unset',
+                          fontWeight: 500
+                        }}
+                      >
+                        {mode}
+                      </button>
+                    ))}
+                  </div>
+
                   <button 
                     className="btn btn-ghost btn-sm"
                     onClick={() => invoke('request_keyframe').then(() => addToast('Keyframe Requested', 'Sent IDR request to host.', 'info')).catch(console.error)}
-                    style={{ background: 'rgba(10, 8, 20, 0.7)', backdropFilter: 'var(--glass-blur)' }}
+                    style={{ background: 'rgba(10, 8, 20, 0.7)', backdropFilter: 'var(--glass-blur)', height: '32px' }}
                   >
                     Request IDR
                   </button>
@@ -1032,7 +1182,7 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
                   <button 
                     className="btn btn-ghost btn-sm"
                     onClick={toggleFullscreen}
-                    style={{ background: 'rgba(10, 8, 20, 0.7)', backdropFilter: 'var(--glass-blur)' }}
+                    style={{ background: 'rgba(10, 8, 20, 0.7)', backdropFilter: 'var(--glass-blur)', height: '32px' }}
                   >
                     {fullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
                   </button>
@@ -1040,6 +1190,7 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
                   <button 
                     className="btn btn-danger btn-sm"
                     onClick={handleDisconnect}
+                    style={{ height: '32px' }}
                   >
                     Disconnect
                   </button>
@@ -1113,6 +1264,119 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
                 <div className="empty-state">
                   <Activity size={32} style={{ opacity: 0.3 }} />
                   <p>Performance analytics will plot once an active stream connects.</p>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 5: Remote Task Manager */}
+          {tab === 'remote_manager' && streamConnected && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <RefreshCw 
+                    size={16} 
+                    className={processesLoading ? 'spinner' : ''} 
+                    style={{ cursor: 'pointer', color: 'var(--accent)' }} 
+                    onClick={fetchHostProcesses} 
+                  />
+                  <h3>Remote Host Processes</h3>
+                </div>
+                <input
+                  type="text"
+                  placeholder="Search processes by name..."
+                  value={processSearch}
+                  onChange={e => setProcessSearch(e.target.value)}
+                  style={{ maxWidth: '300px' }}
+                />
+              </div>
+
+              {processesLoading && hostProcesses.length === 0 ? (
+                <div className="empty-state">
+                  <div className="spinner" />
+                  <p>Retrieving host process list...</p>
+                </div>
+              ) : hostProcesses.length === 0 ? (
+                <div className="empty-state">
+                  <p>No processes found.</p>
+                </div>
+              ) : (
+                <div className="card" style={{ padding: '0', overflow: 'hidden', border: '1px solid var(--border)' }}>
+                  <div style={{ maxHeight: 'calc(100vh - 280px)', overflowY: 'auto' }}>
+                    <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.88rem' }}>
+                      <thead>
+                        <tr style={{ background: 'rgba(255,255,255,0.02)', borderBottom: '1px solid var(--border)' }}>
+                          <th style={{ padding: '12px 16px', fontWeight: 600, color: 'var(--text-secondary)' }}>Process Name</th>
+                          <th style={{ padding: '12px 16px', fontWeight: 600, color: 'var(--text-secondary)' }}>PID</th>
+                          <th style={{ padding: '12px 16px', fontWeight: 600, color: 'var(--text-secondary)' }}>Threads</th>
+                          <th style={{ padding: '12px 16px', fontWeight: 600, color: 'var(--text-secondary)', textAlign: 'right' }}>Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {hostProcesses
+                          .filter(p => p.name.toLowerCase().includes(processSearch.toLowerCase()))
+                          .sort((a, b) => a.name.localeCompare(b.name))
+                          .map(proc => (
+                            <tr key={proc.pid} style={{ borderBottom: '1px solid rgba(255,255,255,0.04)', transition: 'background 0.2s' }}>
+                              <td style={{ padding: '10px 16px', fontWeight: 500, color: '#fff' }}>{proc.name}</td>
+                              <td style={{ padding: '10px 16px', color: 'var(--text-secondary)', fontFamily: 'monospace' }}>{proc.pid}</td>
+                              <td style={{ padding: '10px 16px', color: 'var(--text-secondary)' }}>{proc.threads}</td>
+                              <td style={{ padding: '10px 16px', textAlign: 'right' }}>
+                                <button
+                                  className="btn btn-sm btn-ghost"
+                                  style={{ color: 'var(--danger)', padding: '4px 8px', minHeight: 'unset' }}
+                                  onClick={() => {
+                                    setKillConfirmPid(proc.pid);
+                                    setKillConfirmName(proc.name);
+                                  }}
+                                >
+                                  End Task
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {/* Confirmation Modal */}
+              {killConfirmPid !== null && (
+                <div style={{
+                  position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
+                  background: 'rgba(10, 8, 20, 0.75)', backdropFilter: 'blur(8px)',
+                  display: 'flex', justifyContent: 'center', alignItems: 'center',
+                  zIndex: 1000
+                }}>
+                  <div className="card" style={{ width: '400px', padding: '24px', display: 'flex', flexDirection: 'column', gap: '16px', border: '1px solid var(--border)' }}>
+                    <h3 style={{ color: 'var(--danger)' }}>Confirm End Task</h3>
+                    <p style={{ fontSize: '0.9rem', lineHeight: '1.4' }}>
+                      Are you sure you want to terminate <strong>{killConfirmName}</strong> (PID: {killConfirmPid}) on the host machine?
+                      Unsaved data in this process will be lost.
+                    </p>
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '10px' }}>
+                      <button 
+                        className="btn btn-ghost" 
+                        onClick={() => {
+                          setKillConfirmPid(null);
+                          setKillConfirmName('');
+                        }}
+                      >
+                        Cancel
+                      </button>
+                      <button 
+                        className="btn btn-danger" 
+                        onClick={() => {
+                          killHostProcess(killConfirmPid);
+                          setKillConfirmPid(null);
+                          setKillConfirmName('');
+                        }}
+                      >
+                        End Process
+                      </button>
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
