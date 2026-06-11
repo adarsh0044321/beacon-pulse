@@ -106,6 +106,26 @@ pub enum UiCommand {
     KillHostProcess {
         pid: u32,
     },
+    #[cfg(feature = "player")]
+    ListHostDirectory {
+        path: String,
+    },
+    #[cfg(feature = "player")]
+    DownloadHostFile {
+        path: String,
+    },
+    #[cfg(feature = "player")]
+    HostFileAction {
+        action: String,
+        path: String,
+        new_path: Option<String>,
+    },
+    #[cfg(feature = "player")]
+    UpdateStreamSettings {
+        fps: Option<u32>,
+        scale: Option<f32>,
+        bitrate_bps: Option<u32>,
+    },
 }
 
 /// Messages sent from Service → UI
@@ -201,6 +221,7 @@ pub enum ServiceEvent {
         is_keyframe: bool,
         width: u16,
         height: u16,
+        display_id: u8,
     },
     #[cfg(feature = "player")]
     StreamConnected {
@@ -229,6 +250,28 @@ pub enum ServiceEvent {
     HostProcessKilled {
         pid: u32,
         success: bool,
+    },
+    #[cfg(feature = "player")]
+    HostDirectoryList {
+        path: String,
+        entries: Vec<crate::network::FileEntry>,
+        error: Option<String>,
+    },
+    #[cfg(feature = "player")]
+    FileDownloadStart {
+        name: String,
+        size: u64,
+    },
+    #[cfg(feature = "player")]
+    FileDownloadChunk {
+        data: String,
+    },
+    #[cfg(feature = "player")]
+    FileDownloadEnd,
+    #[cfg(feature = "player")]
+    FileActionFinished {
+        success: bool,
+        error: Option<String>,
     },
 
     /// Phase 3: sent immediately after hardware encoder activates
@@ -456,6 +499,25 @@ async fn dispatch_cmd(
                         }
                     };
                     if let Some(c) = code {
+                        let pairing_code_str = c.clone();
+                        let signaling_url = crate::registry::read_string("SignalingServer")
+                            .unwrap_or_else(|| "ws://127.0.0.1:8080".to_string());
+                        let stun_server = crate::registry::read_string("StunServer")
+                            .unwrap_or_else(|| "stun.l.google.com:19302".to_string());
+
+                        tokio::spawn(async move {
+                            if let Err(e) = crate::network::signaling::run_host_signaling_loop(
+                                signaling_url,
+                                pairing_code_str,
+                                crate::network::CONTROL_PORT,
+                                stun_server,
+                            )
+                            .await
+                            {
+                                tracing::warn!("WAN Traversal host signaling loop failed: {}", e);
+                            }
+                        });
+
                         let _ = push_tx.send(ServiceEvent::PairingCode {
                             code: if unattended {
                                 "********".to_string()
@@ -549,8 +611,44 @@ async fn dispatch_cmd(
             pairing_code,
             tls,
         } => {
+            let mut resolved_host_ip = host_ip.clone();
+            let mut resolved_stream_port = stream_port;
+
+            // Check if it is a 6-digit WAN pairing code
+            let is_wan_code = host_ip.len() == 6 && host_ip.chars().all(|c| c.is_ascii_digit());
+
+            if is_wan_code {
+                info!("WAN connection requested via pairing code: {}. Connecting to signaling server...", host_ip);
+                let signaling_url = crate::registry::read_string("SignalingServer")
+                    .unwrap_or_else(|| "ws://127.0.0.1:8080".to_string());
+
+                let local_proxy_port = 45105;
+                match crate::network::signaling::run_player_signaling_loop(
+                    signaling_url,
+                    host_ip.clone(),
+                    local_proxy_port,
+                )
+                .await
+                {
+                    Ok(public_host_addr) => {
+                        info!(
+                            "Successfully traversed NAT. Host public address is: {}",
+                            public_host_addr
+                        );
+                        resolved_host_ip = "127.0.0.1".to_string();
+                        resolved_stream_port = local_proxy_port;
+                    }
+                    Err(e) => {
+                        error!("WAN Traversal failed: {}", e);
+                        return ServiceEvent::Error {
+                            message: format!("WAN Traversal failed: {}", e),
+                        };
+                    }
+                }
+            }
+
             let host_addr: std::net::SocketAddr =
-                match format!("{}:{}", host_ip, stream_port).parse() {
+                match format!("{}:{}", resolved_host_ip, resolved_stream_port).parse() {
                     Ok(a) => a,
                     Err(_) => {
                         return ServiceEvent::Error {
@@ -564,7 +662,53 @@ async fn dispatch_cmd(
                 tokio::sync::mpsc::unbounded_channel::<crate::client_session::ClientEvent>();
             let push = push_tx.clone();
             tokio::spawn(async move {
+                let mut current_file: Option<(String, std::fs::File)> = None;
                 while let Some(ev) = client_ev_rx.recv().await {
+                    match &ev {
+                        crate::client_session::ClientEvent::FileDownloadStart { name, size } => {
+                            info!("File download started: {}, size: {}", name, size);
+                            let mut dest_path = dirs_next::download_dir()
+                                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                            dest_path.push(name);
+                            match std::fs::File::create(&dest_path) {
+                                Ok(file) => {
+                                    info!("Creating download file at {:?}", dest_path);
+                                    current_file = Some((name.clone(), file));
+                                }
+                                Err(e) => {
+                                    error!(
+                                        "Failed to create download file at {:?}: {}",
+                                        dest_path, e
+                                    );
+                                    current_file = None;
+                                }
+                            }
+                        }
+                        crate::client_session::ClientEvent::FileDownloadChunk { data } => {
+                            if let Some((ref name, ref mut file)) = current_file {
+                                use base64::prelude::*;
+                                if let Ok(bytes) = BASE64_STANDARD.decode(data) {
+                                    use std::io::Write;
+                                    if let Err(e) = file.write_all(&bytes) {
+                                        error!(
+                                            "Failed to write chunk to download file {}: {}",
+                                            name, e
+                                        );
+                                    }
+                                } else {
+                                    error!("Failed to decode base64 chunk for download {}", name);
+                                }
+                            }
+                        }
+                        crate::client_session::ClientEvent::FileDownloadEnd => {
+                            if let Some((name, mut file)) = current_file.take() {
+                                use std::io::Write;
+                                let _ = file.flush();
+                                info!("Download completed successfully: {}", name);
+                            }
+                        }
+                        _ => {}
+                    }
                     let se = client_event_to_service(ev);
                     if push.send(se).is_err() {
                         break;
@@ -860,7 +1004,8 @@ async fn dispatch_cmd(
         UiCommand::ListHostProcesses => {
             let cs = state.client_session.lock().await;
             if let Some(ref handle) = *cs {
-                if let Err(e) = handle.send_input(crate::network::ControlMessage::ListHostProcesses) {
+                if let Err(e) = handle.send_input(crate::network::ControlMessage::ListHostProcesses)
+                {
                     error!(error = %e, "Failed to send ListHostProcesses request to host");
                     return ServiceEvent::Error {
                         message: e.to_string(),
@@ -879,8 +1024,110 @@ async fn dispatch_cmd(
         UiCommand::KillHostProcess { pid } => {
             let cs = state.client_session.lock().await;
             if let Some(ref handle) = *cs {
-                if let Err(e) = handle.send_input(crate::network::ControlMessage::KillHostProcess { pid }) {
+                if let Err(e) =
+                    handle.send_input(crate::network::ControlMessage::KillHostProcess { pid })
+                {
                     error!(error = %e, "Failed to send KillHostProcess request to host");
+                    return ServiceEvent::Error {
+                        message: e.to_string(),
+                    };
+                }
+            }
+            ServiceEvent::RecvStats {
+                fps: 0.0,
+                packet_loss_pct: 0.0,
+                rtt_ms: 0,
+                bitrate_kbps: 0,
+            }
+        }
+
+        #[cfg(feature = "player")]
+        UiCommand::ListHostDirectory { path } => {
+            let cs = state.client_session.lock().await;
+            if let Some(ref handle) = *cs {
+                if let Err(e) = handle
+                    .send_input(crate::network::ControlMessage::BrowseDirectoryRequest { path })
+                {
+                    error!(error = %e, "Failed to send BrowseDirectoryRequest request to host");
+                    return ServiceEvent::Error {
+                        message: e.to_string(),
+                    };
+                }
+            }
+            ServiceEvent::RecvStats {
+                fps: 0.0,
+                packet_loss_pct: 0.0,
+                rtt_ms: 0,
+                bitrate_kbps: 0,
+            }
+        }
+
+        #[cfg(feature = "player")]
+        UiCommand::DownloadHostFile { path } => {
+            let cs = state.client_session.lock().await;
+            if let Some(ref handle) = *cs {
+                if let Err(e) =
+                    handle.send_input(crate::network::ControlMessage::DownloadFileRequest { path })
+                {
+                    error!(error = %e, "Failed to send DownloadFileRequest request to host");
+                    return ServiceEvent::Error {
+                        message: e.to_string(),
+                    };
+                }
+            }
+            ServiceEvent::RecvStats {
+                fps: 0.0,
+                packet_loss_pct: 0.0,
+                rtt_ms: 0,
+                bitrate_kbps: 0,
+            }
+        }
+
+        #[cfg(feature = "player")]
+        UiCommand::HostFileAction {
+            action,
+            path,
+            new_path,
+        } => {
+            let cs = state.client_session.lock().await;
+            if let Some(ref handle) = *cs {
+                if let Err(e) =
+                    handle.send_input(crate::network::ControlMessage::FileActionRequest {
+                        action,
+                        path,
+                        new_path,
+                    })
+                {
+                    error!(error = %e, "Failed to send FileActionRequest request to host");
+                    return ServiceEvent::Error {
+                        message: e.to_string(),
+                    };
+                }
+            }
+            ServiceEvent::RecvStats {
+                fps: 0.0,
+                packet_loss_pct: 0.0,
+                rtt_ms: 0,
+                bitrate_kbps: 0,
+            }
+        }
+
+        #[cfg(feature = "player")]
+        UiCommand::UpdateStreamSettings {
+            fps,
+            scale,
+            bitrate_bps,
+        } => {
+            let cs = state.client_session.lock().await;
+            if let Some(ref handle) = *cs {
+                if let Err(e) =
+                    handle.send_input(crate::network::ControlMessage::UpdateStreamSettings {
+                        fps,
+                        scale,
+                        bitrate_bps,
+                    })
+                {
+                    error!(error = %e, "Failed to send UpdateStreamSettings request to host");
                     return ServiceEvent::Error {
                         message: e.to_string(),
                     };
@@ -977,12 +1224,14 @@ fn client_event_to_service(ev: client_session::ClientEvent) -> ServiceEvent {
             is_keyframe,
             width,
             height,
+            display_id,
         } => ServiceEvent::VideoChunk {
             data,
             timestamp_us,
             is_keyframe,
             width,
             height,
+            display_id,
         },
         client_session::ClientEvent::Connected {
             host_addr,
@@ -1013,6 +1262,25 @@ fn client_event_to_service(ev: client_session::ClientEvent) -> ServiceEvent {
         }
         client_session::ClientEvent::HostProcessKilled { pid, success } => {
             ServiceEvent::HostProcessKilled { pid, success }
+        }
+        client_session::ClientEvent::HostDirectoryList {
+            path,
+            entries,
+            error,
+        } => ServiceEvent::HostDirectoryList {
+            path,
+            entries,
+            error,
+        },
+        client_session::ClientEvent::FileDownloadStart { name, size } => {
+            ServiceEvent::FileDownloadStart { name, size }
+        }
+        client_session::ClientEvent::FileDownloadChunk { data } => {
+            ServiceEvent::FileDownloadChunk { data }
+        }
+        client_session::ClientEvent::FileDownloadEnd => ServiceEvent::FileDownloadEnd,
+        client_session::ClientEvent::FileActionFinished { success, error } => {
+            ServiceEvent::FileActionFinished { success, error }
         }
     }
 }
@@ -1414,10 +1682,10 @@ async fn handle_ws_client(
 
 #[cfg(windows)]
 pub fn list_processes() -> Vec<crate::network::ProcessInfo> {
+    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32First, Process32Next, PROCESSENTRY32, TH32CS_SNAPPROCESS,
     };
-    use windows::Win32::Foundation::CloseHandle;
 
     let mut processes = Vec::new();
     unsafe {
@@ -1431,7 +1699,11 @@ pub fn list_processes() -> Vec<crate::network::ProcessInfo> {
 
             if Process32First(snapshot, &mut entry).is_ok() {
                 loop {
-                    let name_len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                    let name_len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
                     let name_bytes: Vec<u8> = entry.szExeFile[..name_len]
                         .iter()
                         .map(|&c| c as u8)
@@ -1462,10 +1734,8 @@ pub fn list_processes() -> Vec<crate::network::ProcessInfo> {
 
 #[cfg(windows)]
 pub fn kill_process(pid: u32) -> bool {
-    use windows::Win32::System::Threading::{
-        OpenProcess, TerminateProcess, PROCESS_TERMINATE,
-    };
     use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 
     unsafe {
         let handle = OpenProcess(PROCESS_TERMINATE, false, pid);
