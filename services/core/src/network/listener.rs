@@ -14,7 +14,7 @@ pub static CURSOR_CHANNEL: Lazy<tokio::sync::broadcast::Sender<ControlMessage>> 
     tx
 });
 
-pub static CLIPBOARD_CHANNEL: Lazy<tokio::sync::broadcast::Sender<ControlMessage>> =
+pub static CLIPBOARD_CHANNEL: Lazy<tokio::sync::broadcast::Sender<(String, ControlMessage)>> =
     Lazy::new(|| {
         let (tx, _) = tokio::sync::broadcast::channel(16);
         tx
@@ -117,6 +117,9 @@ where
     let mut lines = BufReader::new(reader).lines();
     let peer_ip = peer_addr.ip();
 
+    let session_id_shared = Arc::new(std::sync::Mutex::new(String::new()));
+    let session_id_clone = Arc::clone(&session_id_shared);
+
     let mut cursor_rx = CURSOR_CHANNEL.subscribe();
     let mut clipboard_rx = CLIPBOARD_CHANNEL.subscribe();
     let writer_clone = Arc::clone(&writer_shared);
@@ -132,13 +135,16 @@ where
                         }
                     }
                 }
-                Ok(clipboard_msg) = clipboard_rx.recv() => {
-                    let clipboard_enabled = crate::registry::read_dword("Clipboard").unwrap_or(1) == 1;
-                    if clipboard_enabled {
-                        if let Ok(json) = serde_json::to_string(&clipboard_msg) {
-                            let mut w = writer_clone.lock().await;
-                            if w.write_all((json + "\n").as_bytes()).await.is_err() {
-                                break;
+                Ok((sender_id, clipboard_msg)) = clipboard_rx.recv() => {
+                    let my_id = session_id_clone.lock().unwrap().clone();
+                    if !my_id.is_empty() && sender_id != my_id {
+                        let clipboard_enabled = crate::registry::read_dword("Clipboard").unwrap_or(1) == 1;
+                        if clipboard_enabled {
+                            if let Ok(json) = serde_json::to_string(&clipboard_msg) {
+                                let mut w = writer_clone.lock().await;
+                                if w.write_all((json + "\n").as_bytes()).await.is_err() {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -243,6 +249,7 @@ where
 
                     // Accept: generate session, reply with UDP stream port
                     session_id = uuid::Uuid::new_v4().to_string();
+                    *session_id_shared.lock().unwrap() = session_id.clone();
                     let stream_port = {
                         let hs = state.host_session.lock().await;
                         if let Some(ref handle) = *hs {
@@ -404,25 +411,34 @@ where
                 }
 
                 ControlMessage::FileStart { name, size } => {
-                    info!("File transfer started: {}, size: {}", name, size);
-                    let path = std::path::Path::new(&name);
-                    let file_name = path.file_name()
-                        .and_then(|f| f.to_str())
-                        .unwrap_or("received_file");
+                    let file_transfer_enabled = crate::registry::read_dword("FileTransfer").unwrap_or(1) == 1;
+                    if !file_transfer_enabled {
+                        warn!("File transfer upload blocked: disabled by host policy");
+                        current_file = None;
+                    } else {
+                        info!("File transfer started: {}, size: {}", name, size);
+                        let normalized_name = name.replace('\\', "/");
+                        let file_name = normalized_name
+                            .split('/')
+                            .last()
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                            .unwrap_or("received_file");
 
-                    let mut dest_path = dirs_next::download_dir()
-                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                        let mut dest_path = dirs_next::download_dir()
+                            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
 
-                    dest_path.push(file_name);
+                        dest_path.push(file_name);
 
-                    match std::fs::File::create(&dest_path) {
-                        Ok(file) => {
-                            info!("Creating file at {:?}", dest_path);
-                            current_file = Some((file_name.to_string(), file));
-                        }
-                        Err(e) => {
-                            error!("Failed to create file at {:?}: {}", dest_path, e);
-                            current_file = None;
+                        match std::fs::File::create(&dest_path) {
+                            Ok(file) => {
+                                info!("Creating file at {:?}", dest_path);
+                                current_file = Some((file_name.to_string(), file));
+                            }
+                            Err(e) => {
+                                error!("Failed to create file at {:?}: {}", dest_path, e);
+                                current_file = None;
+                            }
                         }
                     }
                 }
@@ -462,7 +478,7 @@ where
                                 *last_written = text.clone();
                             }
                             crate::input::write_clipboard_text(&text);
-                            let _ = CLIPBOARD_CHANNEL.send(ControlMessage::ClipboardSync { text });
+                            let _ = CLIPBOARD_CHANNEL.send((session_id.clone(), ControlMessage::ClipboardSync { text }));
                         }
                     }
                 }

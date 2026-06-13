@@ -489,7 +489,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
                             exe_path
                         };
                         let path_str = startup_exe.to_string_lossy();
-                        if registry::write_startup(&path_str, "") {
+                        if registry::write_startup("BeaconHost", &path_str, "boot beacon.exe") {
                             registry::write_dword("StartupEnabled", 1);
                             println!(
                                 "      ✓ Enabled: Added to Windows startup (with crash recovery)."
@@ -972,7 +972,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
                     match set_input.trim() {
                         "1" => {
                             if startup {
-                                registry::delete_startup();
+                                registry::delete_startup("BeaconHost");
                                 registry::write_dword("StartupEnabled", 0);
                                 println!("      ✓ Removed from Windows startup.");
                             } else {
@@ -986,7 +986,11 @@ pub fn run(args: Vec<String>) -> Result<()> {
                                         exe_path
                                     };
                                     let path_str = startup_exe.to_string_lossy();
-                                    if registry::write_startup(&path_str, "") {
+                                    if registry::write_startup(
+                                        "BeaconHost",
+                                        &path_str,
+                                        "boot beacon.exe",
+                                    ) {
                                         registry::write_dword("StartupEnabled", 1);
                                         println!("      ✓ Added to Windows startup (with crash recovery).");
                                     } else {
@@ -1274,6 +1278,19 @@ fn start_sharing_service(
             }
         });
 
+        // Start web / WebSocket server if Web UI mode (1) is active
+        let ui_mode = registry::read_dword("UiMode").unwrap_or(1);
+        if ui_mode == 1 {
+            let web_state = Arc::clone(&state);
+            tokio::spawn(async move {
+                if let Err(e) =
+                    crate::ipc::run_web_server(web_state, 45199, false, false).await
+                {
+                    error!("Web server failed: {}", e);
+                }
+            });
+        }
+
         // Start UDP broadcast advertiser
         let hostname = hostname::get()
             .map(|h| h.to_string_lossy().to_string())
@@ -1286,11 +1303,13 @@ fn start_sharing_service(
         );
         *state.broadcast_cancel.lock().await = Some(cancel_tx);
 
-        // Handle Ctrl+C shutdown
+        // Handle Ctrl+C shutdown (non-fatal if console handles are missing/detached in background mode)
         let tx = shutdown_tx.clone();
-        ctrlc::set_handler(move || {
+        if let Err(e) = ctrlc::set_handler(move || {
             let _ = tx.send(());
-        })?;
+        }) {
+            tracing::warn!("Failed to set Ctrl+C handler: {}", e);
+        }
 
         // ── Spawn System Tray Icon ───────────────────────────────────
         if is_bg_service {

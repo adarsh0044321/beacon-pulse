@@ -43,14 +43,19 @@ pub enum SignalingMessage {
 /// Sends a Binding Request and parses the response for `MAPPED-ADDRESS` (0x0001)
 /// or `XOR-MAPPED-ADDRESS` (0x0020) attributes.
 pub async fn query_stun_server(server_addr: &str) -> Result<SocketAddr> {
+    let mut resolved_addr = server_addr.to_string();
+    if !resolved_addr.contains(':') {
+        resolved_addr.push_str(":3478");
+    }
     let socket = UdpSocket::bind("0.0.0.0:0").await?;
 
     // Resolve STUN server address
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(server_addr).await?.collect();
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&resolved_addr).await?.collect();
     let dest = addrs
-        .first()
-        .ok_or_else(|| anyhow!("Failed to resolve STUN server address"))?;
-    socket.connect(dest).await?;
+        .iter()
+        .find(|addr| addr.is_ipv4())
+        .ok_or_else(|| anyhow!("Failed to resolve STUN server IPv4 address"))?;
+    socket.connect(*dest).await?;
 
     // RFC 5389 STUN binding request header (20 bytes)
     // - STUN Message Type: 0x0001 (Binding Request)
@@ -293,11 +298,18 @@ async fn handle_proxied_connection(
 
     // Read from websocket, write to local TCP
     let t1 = tokio::spawn(async move {
-        while let Some(Ok(Message::Text(txt))) = ws_rx_full.next().await {
-            if let Ok(data) = B64.decode(&txt) {
-                if tcp_write.write_all(&data).await.is_err() {
-                    break;
+        while let Some(msg_res) = ws_rx_full.next().await {
+            match msg_res {
+                Ok(Message::Text(txt)) => {
+                    if let Ok(data) = B64.decode(&txt) {
+                        if tcp_write.write_all(&data).await.is_err() {
+                            break;
+                        }
+                    }
                 }
+                Ok(Message::Close(_)) => break,
+                Err(_) => break,
+                _ => {}
             }
         }
     });
@@ -442,11 +454,18 @@ pub async fn run_player_signaling_loop(
                     let (mut ws_tx_full, mut ws_rx_full) = ws_stream_full.split();
 
                     tokio::spawn(async move {
-                        while let Some(Ok(Message::Text(txt))) = ws_rx_full.next().await {
-                            if let Ok(data) = B64.decode(&txt) {
-                                if tcp_write.write_all(&data).await.is_err() {
-                                    break;
+                        while let Some(msg_res) = ws_rx_full.next().await {
+                            match msg_res {
+                                Ok(Message::Text(txt)) => {
+                                    if let Ok(data) = B64.decode(&txt) {
+                                        if tcp_write.write_all(&data).await.is_err() {
+                                            break;
+                                        }
+                                    }
                                 }
+                                Ok(Message::Close(_)) => break,
+                                Err(_) => break,
+                                _ => {}
                             }
                         }
                     });
