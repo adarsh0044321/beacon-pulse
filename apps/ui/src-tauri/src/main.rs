@@ -73,9 +73,18 @@ fn start_watchdog(app: &tauri::App, is_player: bool) {
         let mut watchdog_path = None;
 
         // Try Tauri Resource Resolver (official bundle path)
-        if let Ok(path) = app.path().resolve("resources/beacon-watchdog.exe", tauri::path::BaseDirectory::Resource) {
+        if let Ok(path) = app.path().resolve("beacon-watchdog.exe", tauri::path::BaseDirectory::Resource) {
             if path.exists() {
                 watchdog_path = Some(path);
+            }
+        }
+
+        // Try legacy Tauri Resource Resolver path
+        if watchdog_path.is_none() {
+            if let Ok(path) = app.path().resolve("resources/beacon-watchdog.exe", tauri::path::BaseDirectory::Resource) {
+                if path.exists() {
+                    watchdog_path = Some(path);
+                }
             }
         }
 
@@ -185,10 +194,12 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_host_ips,
             list_windows,
             list_monitors,
             start_share,
             stop_share,
+            get_active_share,
             set_bitrate,
             generate_pairing_code,
             kick_client,
@@ -236,6 +247,11 @@ fn main() {
 // ── Tauri commands ────────────────────────────────────────────────────────────
 
 #[tauri::command]
+async fn get_host_ips() -> Result<Vec<String>, String> {
+    Ok(lanshare_service::network::broadcast::get_local_ips())
+}
+
+#[tauri::command]
 async fn list_windows(state: State<'_, AppData>) -> Result<Value, String> {
     let resp = ipc_send(&state, serde_json::json!({ "cmd": "list_windows" }))?;
     // Service returns {"event":"window_list","windows":[...]}; unwrap the array
@@ -266,6 +282,11 @@ async fn start_share(target: Value, state: State<'_, AppData>) -> Result<Value, 
 #[tauri::command]
 async fn stop_share(state: State<'_, AppData>) -> Result<Value, String> {
     ipc_send(&state, serde_json::json!({ "cmd": "stop_share" }))
+}
+
+#[tauri::command]
+async fn get_active_share(state: State<'_, AppData>) -> Result<Value, String> {
+    ipc_send(&state, serde_json::json!({ "cmd": "get_active_share" }))
 }
 
 /// Phase 3: apply a new encoder bitrate from the Settings slider.

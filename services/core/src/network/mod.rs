@@ -11,6 +11,7 @@ pub mod signaling;
 pub mod streamer;
 #[cfg(feature = "host")]
 pub mod udp_stream;
+pub mod webrtc;
 
 use serde::{Deserialize, Serialize};
 
@@ -59,6 +60,10 @@ pub enum ControlMessage {
     KillHostProcess {
         pid: u32,
     },
+    ListHostMonitors,
+    SwitchHostMonitor {
+        display_handle: isize,
+    },
 
     // Host → Client
     JoinAccepted {
@@ -99,6 +104,9 @@ pub enum ControlMessage {
     HostProcessKilled {
         pid: u32,
         success: bool,
+    },
+    HostMonitorList {
+        monitors: Vec<crate::capture::display_list::MonitorInfo>,
     },
     // File Manager
     BrowseDirectoryRequest {

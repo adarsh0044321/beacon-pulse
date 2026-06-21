@@ -1,3 +1,5 @@
+pub mod audio;
+pub mod audio_player;
 pub mod capture_manager;
 pub mod compatibility;
 pub mod dda;
