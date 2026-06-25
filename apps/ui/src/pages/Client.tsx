@@ -28,6 +28,208 @@ interface ParsedLog {
 // WebCodecs decoder hook
 // ─────────────────────────────────────────────────────────────────────────────
 
+// Helper to convert H.264 Annex-B bitstream (delimited by 0x00000001 or 0x000001 start codes)
+// to AVCC format (length-prefixed NAL units with 4-byte length prefix).
+function annexBToAvcc(bytes: Uint8Array): Uint8Array {
+  const len = bytes.length;
+  const offsets: number[] = [];
+  
+  let i = 0;
+  while (i < len - 2) {
+    if (bytes[i] === 0 && bytes[i + 1] === 0) {
+      if (bytes[i + 2] === 1) {
+        offsets.push(i);
+        i += 3;
+        continue;
+      } else if (i + 3 < len && bytes[i + 2] === 0 && bytes[i + 3] === 1) {
+        offsets.push(i);
+        i += 4;
+        continue;
+      }
+    }
+    i++;
+  }
+  
+  if (offsets.length === 0) {
+    return bytes;
+  }
+  
+  const nalUnits: Uint8Array[] = [];
+  for (let idx = 0; idx < offsets.length; idx++) {
+    const start = offsets[idx];
+    const nextStart = idx + 1 < offsets.length ? offsets[idx + 1] : len;
+    
+    let startCodeLen = 3;
+    if (start + 3 < len && bytes[start] === 0 && bytes[start + 1] === 0 && bytes[start + 2] === 0 && bytes[start + 3] === 1) {
+      startCodeLen = 4;
+    }
+    
+    const payloadStart = start + startCodeLen;
+    let payloadEnd = nextStart;
+    
+    while (payloadEnd > payloadStart && bytes[payloadEnd - 1] === 0) {
+      payloadEnd--;
+    }
+    
+    if (payloadEnd > payloadStart) {
+      nalUnits.push(bytes.subarray(payloadStart, payloadEnd));
+    }
+  }
+  
+  if (nalUnits.length === 0) {
+    return bytes;
+  }
+  
+  let totalSize = 0;
+  for (const nal of nalUnits) {
+    totalSize += 4 + nal.length;
+  }
+  
+  const avcc = new Uint8Array(totalSize);
+  let writeOffset = 0;
+  for (const nal of nalUnits) {
+    const nalLen = nal.length;
+    avcc[writeOffset] = (nalLen >> 24) & 0xff;
+    avcc[writeOffset + 1] = (nalLen >> 16) & 0xff;
+    avcc[writeOffset + 2] = (nalLen >> 8) & 0xff;
+    avcc[writeOffset + 3] = nalLen & 0xff;
+    avcc.set(nal, writeOffset + 4);
+    writeOffset += 4 + nalLen;
+  }
+  
+  return avcc;
+}
+
+function arraysEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+// Helper to construct AVCDecoderConfigurationRecord (description) from H.264 SPS/PPS NAL units
+function buildAvcDescription(bytes: Uint8Array): Uint8Array | null {
+  const len = bytes.length;
+  let sps: Uint8Array | null = null;
+  let pps: Uint8Array | null = null;
+  
+  // Find all start codes and extract NAL units
+  let i = 0;
+  const offsets: number[] = [];
+  while (i < len - 2) {
+    if (bytes[i] === 0 && bytes[i + 1] === 0) {
+      if (bytes[i + 2] === 1) {
+        offsets.push(i);
+        i += 3;
+        continue;
+      } else if (i + 3 < len && bytes[i + 2] === 0 && bytes[i + 3] === 1) {
+        offsets.push(i);
+        i += 4;
+        continue;
+      }
+    }
+    i++;
+  }
+  
+  for (let idx = 0; idx < offsets.length; idx++) {
+    const start = offsets[idx];
+    const nextStart = idx + 1 < offsets.length ? offsets[idx + 1] : len;
+    
+    let startCodeLen = 3;
+    if (start + 3 < len && bytes[start] === 0 && bytes[start + 1] === 0 && bytes[start + 2] === 0 && bytes[start + 3] === 1) {
+      startCodeLen = 4;
+    }
+    
+    const payloadStart = start + startCodeLen;
+    let payloadEnd = nextStart;
+    while (payloadEnd > payloadStart && bytes[payloadEnd - 1] === 0) {
+      payloadEnd--;
+    }
+    
+    if (payloadEnd > payloadStart) {
+      const nal = bytes.subarray(payloadStart, payloadEnd);
+      const nalType = nal[0] & 0x1f;
+      if (nalType === 7) sps = nal;
+      if (nalType === 8) pps = nal;
+    }
+  }
+  
+  if (!sps || !pps) {
+    return null;
+  }
+  
+  const profileIdc = sps[1];
+  const constraints = sps[2];
+  const levelIdc = sps[3];
+  
+  const descSize = 11 + sps.length + 3 + pps.length;
+  const desc = new Uint8Array(descSize);
+  
+  desc[0] = 1; // configurationVersion
+  desc[1] = profileIdc; // AVCProfileIndication
+  desc[2] = constraints; // profile_compatibility
+  desc[3] = levelIdc; // AVCLevelIndication
+  desc[4] = 0xff; // lengthSizeMinusOne | 0xfc (reserved) -> 0xff (4-byte length)
+  desc[5] = 0xe1; // numOfSequenceParameterSets | 0xe0 (reserved) -> 0xe1 (1 SPS)
+  
+  desc[6] = (sps.length >> 8) & 0xff;
+  desc[7] = sps.length & 0xff;
+  desc.set(sps, 8);
+  
+  const ppsOffset = 8 + sps.length;
+  desc[ppsOffset] = 1; // numOfPictureParameterSets
+  desc[ppsOffset + 1] = (pps.length >> 8) & 0xff;
+  desc[ppsOffset + 2] = pps.length & 0xff;
+  desc.set(pps, ppsOffset + 3);
+  
+  return desc;
+}
+
+// Helper to parse H.264 SPS (Sequence Parameter Set) from Annex-B bitstream
+// to extract profile_idc, constraint_set_flags, and level_idc and construct the WebCodecs codec string.
+function parseSpsCodec(bytes: Uint8Array): string | null {
+  const len = bytes.length;
+  let i = 0;
+  while (i < len - 4) {
+    let startCodeLen = 0;
+    if (bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 1) {
+      startCodeLen = 3;
+    } else if (bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 0 && bytes[i + 3] === 1) {
+      startCodeLen = 4;
+    }
+
+    if (startCodeLen > 0) {
+      const nalOffset = i + startCodeLen;
+      if (nalOffset < len) {
+        const nalHeader = bytes[nalOffset];
+        const nalType = nalHeader & 0x1F;
+        if (nalType === 7) { // SPS NAL unit
+          if (nalOffset + 3 < len) {
+            const profileIdc = bytes[nalOffset + 1];
+            const profileConstraints = bytes[nalOffset + 2];
+            const levelIdc = bytes[nalOffset + 3];
+            
+            const validProfiles = [66, 77, 88, 100, 110, 122, 244];
+            if (validProfiles.includes(profileIdc)) {
+              const toHex = (val: number) => val.toString(16).padStart(2, '0').toLowerCase();
+              // For H.264 WebCodecs, using a high level like Level 5.1 (0x33) is recommended for compatibility
+              // so the decoder is prepared to handle any resolution/bitrate up to that level.
+              // We also map Baseline Profile (66) constraints to c0 (Constrained Baseline) which is widely supported.
+              const constraints = profileIdc === 66 ? 0xc0 : profileConstraints;
+              return `avc1.${toHex(profileIdc)}${toHex(constraints)}33`;
+            }
+          }
+        }
+      }
+      i += startCodeLen;
+    } else {
+      i++;
+    }
+  }
+  return null;
+}
+
 function useMultiWebCodecsDecoder() {
   const decodersRef = useRef<Map<number, {
     decoder: VideoDecoder | null;
@@ -35,6 +237,10 @@ function useMultiWebCodecsDecoder() {
     frameCount: number;
     lastFpsCheck: number;
     stats: DecoderStats;
+    configuredCodec: string | null;
+    configuredDescription: Uint8Array | null;
+    chunksFed: number;
+    hardwarePreference: 'no-preference' | 'prefer-hardware' | 'prefer-software';
   }>>(new Map());
   const [displayStats, setDisplayStats] = useState<Record<number, DecoderStats>>({});
   const [errors, setErrors] = useState<Record<number, string>>({});
@@ -48,20 +254,26 @@ function useMultiWebCodecsDecoder() {
         frameCount: 0,
         lastFpsCheck: Date.now(),
         stats: { fps: 0, decodeMs: 0, frames: 0, keyframes: 0 },
+        configuredCodec: null,
+        configuredDescription: null,
+        chunksFed: 0,
+        hardwarePreference: 'no-preference',
       };
       decodersRef.current.set(displayId, instance);
     }
     
-    if (instance.canvas !== canvas) {
+    if (canvas && instance.canvas !== canvas) {
       instance.canvas = canvas;
       if (instance.decoder) {
         instance.decoder.close();
         instance.decoder = null;
+        instance.configuredCodec = null;
+        instance.configuredDescription = null;
       }
     }
   }, []);
 
-  const initDecoder = useCallback((displayId: number, width: number, height: number) => {
+  const initDecoder = useCallback((displayId: number, width: number, height: number, codecStr: string = 'avc1.640033', description?: Uint8Array) => {
     let instance = decodersRef.current.get(displayId);
     if (!instance || !instance.canvas) return;
 
@@ -91,6 +303,7 @@ function useMultiWebCodecsDecoder() {
           }
           frame.close();
           instance.frameCount++;
+          instance.chunksFed = 0; // successfully decoded a frame
 
           const now = Date.now();
           if (now - instance.lastFpsCheck >= 1000) {
@@ -115,15 +328,22 @@ function useMultiWebCodecsDecoder() {
         },
       });
 
-      decoder.configure({
-        codec: 'avc1.640033', // High Profile H.264, Level 5.1 (supporting both High and Baseline profiles)
+      console.log(`[WebCodecs] Configuring decoder on display ${displayId} with codec: ${codecStr} (Accel: ${instance.hardwarePreference}, HasDesc: ${!!description})`);
+      const config: VideoDecoderConfig = {
+        codec: codecStr,
         codedWidth: width,
         codedHeight: height,
         optimizeForLatency: true,
-        hardwareAcceleration: 'prefer-hardware',
-      });
+        hardwareAcceleration: instance.hardwarePreference,
+      };
+      if (description) {
+        config.description = description;
+      }
+      decoder.configure(config);
 
       instance.decoder = decoder;
+      instance.configuredCodec = codecStr;
+      instance.configuredDescription = description || null;
       setErrors(prev => {
         const copy = { ...prev };
         delete copy[displayId];
@@ -146,20 +366,49 @@ function useMultiWebCodecsDecoder() {
     let instance = decodersRef.current.get(displayId);
     if (!instance || !instance.canvas) return;
 
-    if (!instance.decoder || instance.decoder.state === 'closed') {
-      initDecoder(displayId, width, height);
-    }
-    const decoder = instance.decoder!;
-    if (decoder.state !== 'configured') return;
-
     const raw = atob(data);
     const bytes = new Uint8Array(raw.length);
     for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
 
+    let targetCodec = instance.configuredCodec || 'avc1.640033';
+    let description: Uint8Array | undefined = undefined;
+    if (isKeyframe) {
+      const parsed = parseSpsCodec(bytes);
+      if (parsed) {
+        targetCodec = parsed;
+      }
+      const desc = buildAvcDescription(bytes);
+      if (desc) {
+        description = desc;
+      }
+    }
+
+    instance.chunksFed++;
+    if (instance.chunksFed > 45 && instance.frameCount === 0 && instance.hardwarePreference !== 'prefer-software') {
+      console.warn(`[WebCodecs] Fed ${instance.chunksFed} chunks but decoded 0 frames. Triggering automatic fallback to software decoding.`);
+      instance.hardwarePreference = 'prefer-software';
+      initDecoder(displayId, width, height, targetCodec, description);
+      instance.chunksFed = 0;
+    }
+
+    const needsInit = !instance.decoder || 
+      instance.decoder.state === 'closed' || 
+      instance.configuredCodec !== targetCodec ||
+      (description && (!instance.configuredDescription || !arraysEqual(instance.configuredDescription, description)));
+
+    if (needsInit) {
+      initDecoder(displayId, width, height, targetCodec, description);
+    }
+    const decoder = instance.decoder;
+    if (!decoder || decoder.state !== 'configured') return;
+
+    // Convert Annex-B start-coded NALs to AVCC length-prefixed format for WebCodecs
+    const avccBytes = annexBToAvcc(bytes);
+
     const chunk = new EncodedVideoChunk({
       type: isKeyframe ? 'key' : 'delta',
       timestamp: timestampUs,
-      data: bytes,
+      data: avccBytes,
     });
 
     try {
@@ -361,7 +610,12 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
   const [recentConnections, setRecentConnections] = useState<DiscoveredHost[]>([]);
   const [scalingMode, setScalingMode] = useState<'fit' | 'stretch' | 'original'>('fit');
   const [processSearch, setProcessSearch] = useState('');
-  const [remoteSubTab, setRemoteSubTab] = useState<'processes' | 'files'>('processes');
+  const [remoteSubTab, setRemoteSubTab] = useState<'processes' | 'files' | 'shell'>('processes');
+  const [shellOutput, setShellOutput] = useState<string>('');
+  const [shellInput, setShellInput] = useState<string>('');
+  const [hostMonitors, setHostMonitors] = useState<any[]>([]);
+  const [showMonitorSwitcher, setShowMonitorSwitcher] = useState(false);
+  const terminalEndRef = useRef<HTMLDivElement>(null);
   const [killConfirmPid, setKillConfirmPid] = useState<number | null>(null);
   const [killConfirmName, setKillConfirmName] = useState('');
 
@@ -474,6 +728,50 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
     setIsRecording(false);
   };
 
+  const startShellSession = () => {
+    setShellOutput('Connecting to host terminal shell...\n');
+    invoke('start_shell').catch(err => {
+      setShellOutput(prev => prev + `Error starting shell: ${(err as any).message}\n`);
+    });
+  };
+
+  const sendShellCommand = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!shellInput) return;
+    const cmdToSend = shellInput + '\n';
+    invoke('send_shell_input', { text: cmdToSend }).catch(err => {
+      setShellOutput(prev => prev + `Error sending input: ${(err as any).message}\n`);
+    });
+    setShellInput('');
+  };
+
+  const fetchHostMonitors = () => {
+    invoke<any[]>('list_host_monitors')
+      .then(monitors => {
+        setHostMonitors(monitors);
+      })
+      .catch(err => {
+        addToast('Error', `Failed to list host monitors: ${(err as any).message}`, 'error');
+      });
+  };
+
+  const handleSwitchMonitor = (displayHandle: number) => {
+    invoke('switch_host_monitor', { displayHandle })
+      .then(() => {
+        addToast('Monitor Switched', 'Request to switch screen target sent.', 'success');
+        setShowMonitorSwitcher(false);
+      })
+      .catch(err => {
+        addToast('Error', `Failed to switch monitor: ${(err as any).message}`, 'error');
+      });
+  };
+
+  useEffect(() => {
+    if (terminalEndRef.current) {
+      terminalEndRef.current.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [shellOutput]);
+
   useEffect(() => {
     return () => {
       if (recordingTimerRef.current) {
@@ -494,6 +792,43 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
   }, [tab, streamConnected]);
 
   // Real-time client logs state
+  const [browserLogs, setBrowserLogs] = useState<string[]>([]);
+  useEffect(() => {
+    const originalLog = console.log;
+    const originalWarn = console.warn;
+    const originalError = console.error;
+
+    const addLog = (type: string, args: any[]) => {
+      const msg = args.map(arg => typeof arg === 'object' ? JSON.stringify(arg) : String(arg)).join(' ');
+      setBrowserLogs(prev => [...prev.slice(-49), `[${type}] ${msg}`]);
+    };
+
+    console.log = (...args) => {
+      addLog('LOG', args);
+      originalLog.apply(console, args);
+    };
+    console.warn = (...args) => {
+      addLog('WARN', args);
+      originalWarn.apply(console, args);
+    };
+    console.error = (...args) => {
+      addLog('ERROR', args);
+      originalError.apply(console, args);
+    };
+
+    const handleWindowError = (e: ErrorEvent) => {
+      addLog('FATAL', [e.message, e.filename, e.lineno]);
+    };
+    window.addEventListener('error', handleWindowError);
+
+    return () => {
+      console.log = originalLog;
+      console.warn = originalWarn;
+      console.error = originalError;
+      window.removeEventListener('error', handleWindowError);
+    };
+  }, []);
+
   const [logs, setLogs] = useState<string[]>([]);
   const [logType, setLogType] = useState<string>('service');
   const [logSearch, setLogSearch] = useState('');
@@ -633,6 +968,10 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
       setPlayerMemoryBytes(event.payload.process_memory_bytes);
     });
 
+    const unlistenShellOutput = listen<{ text: string }>('shell_output', (event) => {
+      setShellOutput(prev => prev + event.payload.text);
+    });
+
     return () => {
       unlistenVideoChunk.then(f => f());
       unlistenConnected.then(f => f());
@@ -640,6 +979,7 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
       unlistenCursorChanged.then(f => f());
       unlistenRecvStats.then(f => f());
       unlistenMetrics.then(f => f());
+      unlistenShellOutput.then(f => f());
     };
   }, [feedChunk, closeAllDecoders, addToast, disconnectFromHost]);
 
@@ -1593,6 +1933,74 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
                     Stream Settings
                   </button>
 
+                  {/* Monitor Switcher Button & Dropdown */}
+                  <div style={{ position: 'relative' }}>
+                    <button
+                      className={`btn ${showMonitorSwitcher ? 'btn-primary' : 'btn-ghost'} btn-sm`}
+                      onClick={() => {
+                        setShowMonitorSwitcher(!showMonitorSwitcher);
+                        if (!showMonitorSwitcher) {
+                          fetchHostMonitors();
+                        }
+                      }}
+                      style={{ height: '32px', background: showMonitorSwitcher ? undefined : 'rgba(10, 8, 20, 0.7)', backdropFilter: showMonitorSwitcher ? undefined : 'var(--glass-blur)' }}
+                    >
+                      Screens
+                    </button>
+                    {showMonitorSwitcher && (
+                      <div className="card" style={{
+                        position: 'absolute',
+                        top: '40px',
+                        right: 0,
+                        width: '240px',
+                        background: 'rgba(10, 8, 20, 0.95)',
+                        backdropFilter: 'blur(12px)',
+                        border: '1px solid var(--border)',
+                        borderRadius: 'var(--radius-md)',
+                        padding: '8px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '4px',
+                        zIndex: 30
+                      }}>
+                        <div style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-secondary)', padding: '6px 8px', borderBottom: '1px solid rgba(255,255,255,0.06)', marginBottom: '4px' }}>
+                          Select Capture Target Display
+                        </div>
+                        {hostMonitors.length === 0 ? (
+                          <div style={{ padding: '8px', fontSize: '0.8rem', color: 'var(--text-muted)', textAlign: 'center' }}>
+                            Loading screens...
+                          </div>
+                        ) : (
+                          hostMonitors.map(m => (
+                            <button
+                              key={m.display_handle}
+                              className="btn btn-ghost btn-sm"
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                padding: '8px',
+                                width: '100%',
+                                minHeight: 'unset',
+                                fontSize: '0.8rem',
+                                color: '#fff',
+                                textAlign: 'left'
+                              }}
+                              onClick={() => handleSwitchMonitor(m.display_handle)}
+                            >
+                              <span>{m.name || `Display ${m.display_handle}`}</span>
+                              {m.is_primary && (
+                                <span style={{ fontSize: '0.65rem', background: 'var(--accent)', color: '#000', padding: '1px 4px', borderRadius: '2px', fontWeight: 'bold' }}>
+                                  Primary
+                                </span>
+                              )}
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    )}
+                  </div>
+
                   <button 
                     className="btn btn-ghost btn-sm"
                     onClick={() => invoke('request_keyframe').then(() => addToast('Keyframe Requested', 'Sent IDR request to host.', 'info')).catch(console.error)}
@@ -1819,7 +2227,7 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
                 borderRadius: 'var(--radius-md)',
                 padding: '4px',
                 gap: '4px',
-                width: '320px'
+                width: '450px'
               }}>
                 <button
                   className={`btn btn-sm ${remoteSubTab === 'processes' ? 'btn-primary' : 'btn-ghost'}`}
@@ -1838,10 +2246,71 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
                 >
                   File Browser
                 </button>
+                <button
+                  className={`btn btn-sm ${remoteSubTab === 'shell' ? 'btn-primary' : 'btn-ghost'}`}
+                  style={{ flex: 1, border: 'none', padding: '6px 12px' }}
+                  onClick={() => {
+                    setRemoteSubTab('shell');
+                    startShellSession();
+                  }}
+                >
+                  Shell Terminal
+                </button>
               </div>
 
               {remoteSubTab === 'files' ? (
                 <FileManager />
+              ) : remoteSubTab === 'shell' ? (
+                <div style={{ display: 'flex', flexDirection: 'column', height: 'calc(100vh - 220px)', background: '#1e1e1e', borderRadius: 'var(--radius-md)', border: '1px solid var(--border)', overflow: 'hidden' }}>
+                  {/* Terminal Header */}
+                  <div style={{ background: '#252526', borderBottom: '1px solid var(--border)', padding: '8px 16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                      <Terminal size={14} style={{ color: 'var(--accent)' }} />
+                      <span>Interactive Remote Shell</span>
+                    </div>
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      style={{ padding: '2px 8px', minHeight: 'unset', fontSize: '0.75rem' }}
+                      onClick={() => {
+                        setShellOutput('');
+                        invoke('start_shell').catch(err => {
+                          setShellOutput(prev => prev + `Error restarting shell: ${(err as any).message}\n`);
+                        });
+                      }}
+                    >
+                      Reset Session
+                    </button>
+                  </div>
+                  
+                  {/* Output Panel */}
+                  <div style={{ flex: 1, padding: '16px', overflowY: 'auto', fontFamily: 'var(--font-mono, monospace)', fontSize: '0.85rem', color: '#d4d4d4', whiteSpace: 'pre-wrap', lineHeight: '1.4' }}>
+                    {shellOutput}
+                    <div ref={terminalEndRef} />
+                  </div>
+                  
+                  {/* Input Form */}
+                  <form onSubmit={sendShellCommand} style={{ borderTop: '1px solid var(--border)', display: 'flex', background: '#1e1e1e' }}>
+                    <span style={{ padding: '12px 0 12px 16px', fontFamily: 'monospace', color: 'var(--accent)', fontSize: '0.85rem' }}>$</span>
+                    <input
+                      type="text"
+                      value={shellInput}
+                      onChange={e => setShellInput(e.target.value)}
+                      placeholder="Type a host command..."
+                      style={{
+                        flex: 1,
+                        background: 'transparent',
+                        border: 'none',
+                        color: '#fff',
+                        fontFamily: 'var(--font-mono, monospace)',
+                        fontSize: '0.85rem',
+                        padding: '12px 16px 12px 8px',
+                        outline: 'none',
+                        boxShadow: 'none'
+                      }}
+                      autoFocus
+                    />
+                  </form>
+                </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
@@ -1961,7 +2430,7 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
             <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', height: '100%', minHeight: 'calc(100vh - 260px)' }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
                 <div style={{ display: 'flex', gap: '8px' }}>
-                  {['service', 'capture', 'network', 'metrics'].map(type => (
+                  {['service', 'capture', 'network', 'metrics', 'browser'].map(type => (
                     <button
                       key={type}
                       className={`btn btn-sm ${logType === type ? 'btn-primary' : 'btn-ghost'}`}
@@ -1983,7 +2452,19 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
 
               {/* Console log box */}
               <div className="logs-console" style={{ flex: 1, maxHeight: 'calc(100vh - 330px)' }}>
-                {logs.length === 0 ? (
+                {logType === 'browser' ? (
+                  browserLogs.length === 0 ? (
+                    <div style={{ color: 'var(--text-muted)', textAlign: 'center', padding: '20px' }}>No browser console logs yet.</div>
+                  ) : (
+                    browserLogs
+                      .filter(log => log.toLowerCase().includes(logSearch.toLowerCase()))
+                      .map((log, index) => (
+                        <div key={index} className={`log-entry ${log.startsWith('[ERROR]') || log.startsWith('[FATAL]') ? 'error' : log.startsWith('[WARN]') ? 'warn' : 'info'}`}>
+                          <span className="log-text">{log}</span>
+                        </div>
+                      ))
+                  )
+                ) : logs.length === 0 ? (
                   <div style={{ color: 'var(--text-muted)', textAlign: 'center', padding: '20px' }}>Loading client logs...</div>
                 ) : (
                   logs

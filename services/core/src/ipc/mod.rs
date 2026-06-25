@@ -1,6 +1,7 @@
 //! Named pipe IPC server — communication bridge between Beacon/Pulse Service and UI.
 //! Protocol: newline-delimited JSON messages.
 
+// Touch to rebuild embedded assets (v2)
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -65,6 +66,8 @@ pub enum UiCommand {
     LeaveStream,
     #[cfg(feature = "host")]
     GeneratePairingCode,
+    #[cfg(feature = "host")]
+    GetHostIps,
     #[allow(dead_code)]
     SetPermission {
         client_id: String,
@@ -87,6 +90,8 @@ pub enum UiCommand {
         kbps: u32,
     },
     Shutdown,
+    SaveSettings { settings: serde_json::Value },
+    LoadSettings,
     #[cfg(feature = "player")]
     SendInput {
         event: crate::network::InputMsg,
@@ -134,6 +139,12 @@ pub enum UiCommand {
     SwitchHostMonitor {
         display_handle: isize,
     },
+    #[cfg(feature = "player")]
+    StartShell,
+    #[cfg(feature = "player")]
+    SendShellInput {
+        text: String,
+    },
 }
 
 /// Messages sent from Service → UI
@@ -179,6 +190,10 @@ pub enum ServiceEvent {
         code: String,
         expires_in: u64,
     },
+    #[cfg(feature = "host")]
+    HostIps {
+        ips: Vec<String>,
+    },
     Stats {
         fps: f32,
         encode_ms: f32,
@@ -193,6 +208,10 @@ pub enum ServiceEvent {
     },
     Error {
         message: String,
+    },
+    SettingsSaved,
+    SettingsLoaded {
+        settings: serde_json::Value,
     },
 
     // Capture state events
@@ -288,6 +307,10 @@ pub enum ServiceEvent {
     FileActionFinished {
         success: bool,
         error: Option<String>,
+    },
+    #[cfg(feature = "player")]
+    ShellOutput {
+        text: String,
     },
 
     /// Phase 3: sent immediately after hardware encoder activates
@@ -842,6 +865,11 @@ async fn dispatch_cmd(
                 }
             }
         }
+        #[cfg(feature = "host")]
+        UiCommand::GetHostIps => {
+            let ips = crate::network::broadcast::get_local_ips();
+            ServiceEvent::HostIps { ips }
+        }
 
         // ── Kick client ───────────────────────────────────────────────────────
         #[cfg(feature = "host")]
@@ -891,7 +919,31 @@ async fn dispatch_cmd(
         // ── Discovery ────────────────────────────────────────────────────────
         #[cfg(feature = "player")]
         UiCommand::DiscoverHosts => {
-            info!("DiscoverHosts: starting parallel scan (mDNS + broadcast + TCP)");
+            info!("DiscoverHosts: starting parallel scan (mDNS + broadcast + TCP + loopback)");
+
+            let control_port = crate::network::CONTROL_PORT;
+
+            // Check loopback interfaces for local host running on same machine
+            let mut loopback_hosts = Vec::new();
+            for loopback_ip in &["127.0.0.1", "127.0.0.2"] {
+                if let Ok(addr) = format!("{}:{}", loopback_ip, control_port).parse::<std::net::SocketAddr>() {
+                    if let Ok(Ok(_)) = tokio::time::timeout(
+                        std::time::Duration::from_millis(150),
+                        tokio::net::TcpStream::connect(&addr),
+                    )
+                    .await
+                    {
+                        loopback_hosts.push(discovery::DiscoveredHost {
+                            name: format!("Local Host ({})", loopback_ip),
+                            address: loopback_ip.to_string(),
+                            port: control_port,
+                            version: None,
+                            mac: None,
+                            tls: None,
+                        });
+                    }
+                }
+            }
 
             // Run mDNS, UDP broadcast, AND TCP port scan in parallel.
             let (mdns_hosts, bcast_hosts, tcp_hosts) = tokio::join!(
@@ -902,13 +954,24 @@ async fn dispatch_cmd(
 
             let mdns_vec = mdns_hosts.unwrap_or_default();
             info!(
+                loopback_count = loopback_hosts.len(),
                 mdns_count = mdns_vec.len(),
                 bcast_count = bcast_hosts.len(),
                 tcp_count = tcp_hosts.len(),
                 "DiscoverHosts: scan complete"
             );
 
-            let mut hosts = mdns_vec;
+            let mut hosts = loopback_hosts;
+
+            // Merge mDNS results
+            for mh in mdns_vec {
+                if !hosts
+                    .iter()
+                    .any(|h| h.address == mh.address && h.port == mh.port)
+                {
+                    hosts.push(mh);
+                }
+            }
 
             // Merge broadcast results
             for bh in bcast_hosts {
@@ -950,6 +1013,158 @@ async fn dispatch_cmd(
                 message: "Service shutting down".to_string(),
             };
             event
+        }
+
+        UiCommand::SaveSettings { settings } => {
+            if let Some(audio) = settings.get("audio_enabled").and_then(|v| v.as_bool()) {
+                crate::registry::write_dword("Audio", if audio { 1 } else { 0 });
+            }
+            if let Some(clipboard) = settings.get("clipboard_enabled").and_then(|v| v.as_bool()) {
+                crate::registry::write_dword("Clipboard", if clipboard { 1 } else { 0 });
+            }
+            if let Some(control) = settings.get("allow_input_control").and_then(|v| v.as_bool()) {
+                crate::registry::write_dword("ControlEnabled", if control { 1 } else { 0 });
+            }
+            if let Some(quality) = settings.get("bitrate_kbps").and_then(|v| v.as_u64()) {
+                crate::registry::write_dword("Quality", quality as u32);
+            }
+            if let Some(fps) = settings.get("fps").and_then(|v| v.as_u64()) {
+                crate::registry::write_dword("Fps", fps as u32);
+            }
+            if let Some(unattended) = settings.get("unattended_mode").and_then(|v| v.as_bool()) {
+                crate::registry::write_dword("Unattended", if unattended { 1 } else { 0 });
+            }
+            if let Some(unattended_pin) = settings.get("unattended_pin").and_then(|v| v.as_str()) {
+                crate::registry::write_string("UnattendedPin", unattended_pin);
+            }
+            if let Some(tls) = settings.get("tls_enabled").and_then(|v| v.as_bool()) {
+                crate::registry::write_dword("TlsEnabled", if tls { 1 } else { 0 });
+            }
+            if let Some(adaptive) = settings.get("adaptive_bitrate_enabled").and_then(|v| v.as_bool()) {
+                crate::registry::write_dword("AdaptiveBitrate", if adaptive { 1 } else { 0 });
+            }
+            if let Some(startup) = settings.get("start_with_windows").and_then(|v| v.as_bool()) {
+                if startup {
+                    if let Ok(exe_path) = std::env::current_exe() {
+                        let exe_str = exe_path.to_string_lossy();
+                        crate::registry::write_startup("BeaconHost", &exe_str, "--service");
+                        crate::registry::write_dword("StartupEnabled", 1);
+                    }
+                } else {
+                    crate::registry::delete_startup("BeaconHost");
+                    crate::registry::write_dword("StartupEnabled", 0);
+                }
+            }
+            if let Some(static_code) = settings.get("static_code").and_then(|v| v.as_str()) {
+                crate::registry::write_string("StaticCode", static_code);
+            }
+            if let Some(use_static_code) = settings.get("use_static_code").and_then(|v| v.as_bool()) {
+                crate::registry::write_dword("UseStaticCode", if use_static_code { 1 } else { 0 });
+            }
+            if let Some(encoder) = settings.get("encoder").and_then(|v| v.as_str()) {
+                crate::registry::write_string("Encoder", encoder);
+            }
+            if let Some(indicator) = settings.get("indicator_mode").and_then(|v| v.as_str()) {
+                crate::registry::write_string("IndicatorMode", indicator);
+            }
+
+            // Save to %APPDATA%\Beacon\settings.json
+            if let Ok(appdata) = std::env::var("APPDATA") {
+                let dir = std::path::PathBuf::from(appdata).join("Beacon");
+                let _ = std::fs::create_dir_all(&dir);
+                let file_path = dir.join("settings.json");
+                if let Ok(file_content) = serde_json::to_string_pretty(&settings) {
+                    let _ = std::fs::write(file_path, file_content);
+                }
+            }
+            ServiceEvent::SettingsSaved
+        }
+
+        UiCommand::LoadSettings => {
+            let mut settings_map = serde_json::Map::new();
+            
+            // Try loading from settings.json first
+            let mut loaded_json = None;
+            if let Ok(appdata) = std::env::var("APPDATA") {
+                let file_path = std::path::PathBuf::from(appdata).join("Beacon").join("settings.json");
+                if let Ok(content) = std::fs::read_to_string(file_path) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+                        if let Some(obj) = val.as_object() {
+                            loaded_json = Some(obj.clone());
+                        }
+                    }
+                }
+            }
+
+            // Always ensure we return all fields. Fallback to registry or default values.
+            let default_keys = [
+                ("audio_enabled", "Audio", serde_json::Value::Bool(false), true),
+                ("clipboard_enabled", "Clipboard", serde_json::Value::Bool(true), true),
+                ("allow_input_control", "ControlEnabled", serde_json::Value::Bool(true), true),
+                ("bitrate_kbps", "Quality", serde_json::Value::Number(8000.into()), false),
+                ("fps", "Fps", serde_json::Value::Number(60.into()), false),
+                ("unattended_mode", "Unattended", serde_json::Value::Bool(false), true),
+                ("tls_enabled", "TlsEnabled", serde_json::Value::Bool(false), true),
+                ("adaptive_bitrate_enabled", "AdaptiveBitrate", serde_json::Value::Bool(true), true),
+                ("start_with_windows", "StartupEnabled", serde_json::Value::Bool(false), true),
+            ];
+
+            for (field_name, reg_key, default_val, is_bool) in default_keys.iter() {
+                let val = if let Some(ref json) = loaded_json {
+                    json.get(*field_name).cloned()
+                } else {
+                    None
+                };
+                
+                let final_val = match val {
+                    Some(v) => v,
+                    None => {
+                        if *is_bool {
+                            serde_json::Value::Bool(crate::registry::read_dword(reg_key).unwrap_or(if let serde_json::Value::Bool(b) = default_val { *b as u32 } else { 0 }) == 1)
+                        } else {
+                            serde_json::Value::Number(crate::registry::read_dword(reg_key).unwrap_or(if let serde_json::Value::Number(n) = default_val { n.as_u64().unwrap_or(0) as u32 } else { 0 }).into())
+                        }
+                    }
+                };
+                settings_map.insert(field_name.to_string(), final_val);
+            }
+
+            let str_keys = [
+                ("unattended_pin", "UnattendedPin", ""),
+                ("static_code", "StaticCode", ""),
+                ("encoder", "Encoder", "software"),
+                ("indicator_mode", "IndicatorMode", "always_show"),
+            ];
+
+            for (field_name, reg_key, default_str) in str_keys.iter() {
+                let val = if let Some(ref json) = loaded_json {
+                    json.get(*field_name).cloned()
+                } else {
+                    None
+                };
+                let final_val = match val {
+                    Some(v) => v,
+                    None => {
+                        serde_json::Value::String(crate::registry::read_string(reg_key).unwrap_or_else(|| default_str.to_string()))
+                    }
+                };
+                settings_map.insert(field_name.to_string(), final_val);
+            }
+
+            let use_static_val = if let Some(ref json) = loaded_json {
+                json.get("use_static_code").cloned()
+            } else {
+                None
+            };
+            let final_use_static = match use_static_val {
+                Some(v) => v,
+                None => {
+                    serde_json::Value::Bool(crate::registry::read_dword("UseStaticCode").unwrap_or(0) == 1)
+                }
+            };
+            settings_map.insert("use_static_code".to_string(), final_use_static);
+
+            ServiceEvent::SettingsLoaded { settings: serde_json::Value::Object(settings_map) }
         }
 
         // ── Phase 3: Live bitrate change ──────────────────────────────────────
@@ -1240,6 +1455,44 @@ async fn dispatch_cmd(
                 bitrate_kbps: 0,
             }
         }
+
+        #[cfg(feature = "player")]
+        UiCommand::StartShell => {
+            let cs = state.client_session.lock().await;
+            if let Some(ref handle) = *cs {
+                if let Err(e) = handle.send_input(crate::network::ControlMessage::ShellStart) {
+                    error!(error = %e, "Failed to send ShellStart request to host");
+                    return ServiceEvent::Error {
+                        message: e.to_string(),
+                    };
+                }
+            }
+            ServiceEvent::RecvStats {
+                fps: 0.0,
+                packet_loss_pct: 0.0,
+                rtt_ms: 0,
+                bitrate_kbps: 0,
+            }
+        }
+
+        #[cfg(feature = "player")]
+        UiCommand::SendShellInput { text } => {
+            let cs = state.client_session.lock().await;
+            if let Some(ref handle) = *cs {
+                if let Err(e) = handle.send_input(crate::network::ControlMessage::ShellInput { text }) {
+                    error!(error = %e, "Failed to send ShellInput request to host");
+                    return ServiceEvent::Error {
+                        message: e.to_string(),
+                    };
+                }
+            }
+            ServiceEvent::RecvStats {
+                fps: 0.0,
+                packet_loss_pct: 0.0,
+                rtt_ms: 0,
+                bitrate_kbps: 0,
+            }
+        }
     }
 }
 
@@ -1384,6 +1637,9 @@ fn client_event_to_service(ev: client_session::ClientEvent) -> ServiceEvent {
         client_session::ClientEvent::FileDownloadEnd => ServiceEvent::FileDownloadEnd,
         client_session::ClientEvent::FileActionFinished { success, error } => {
             ServiceEvent::FileActionFinished { success, error }
+        }
+        client_session::ClientEvent::ShellOutput { text } => {
+            ServiceEvent::ShellOutput { text }
         }
     }
 }
