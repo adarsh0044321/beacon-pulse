@@ -114,7 +114,7 @@ interface SessionState {
   kickClient: (clientId: string) => Promise<void>;
   fetchActiveClients: () => Promise<void>;
   discoverHosts: () => Promise<void>;
-  connectToHost: (host: DiscoveredHost, code: string) => Promise<void>;
+  connectToHost: (host: DiscoveredHost, code: string, clientId?: string | null) => Promise<void>;
   disconnectFromHost: () => void;
   updateStats: (stats: Stats) => void;
   setShareActive: (active: boolean, target?: any) => void;
@@ -312,9 +312,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }
   },
 
-  connectToHost: async (host: DiscoveredHost, code: string) => {
+  connectToHost: async (host: DiscoveredHost, code: string, clientId?: string | null) => {
     try {
-      await invoke('connect_to_host', { address: host.address, port: host.port, code, tls: host.tls ?? false });
+      await invoke('connect_to_host', { address: host.address, port: host.port, code, client_id: clientId || null, tls: host.tls ?? false });
       set({ connectedHost: host });
     } catch (e) {
       console.error('Failed to connect:', e);

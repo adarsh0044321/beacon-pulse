@@ -67,10 +67,6 @@ function annexBToAvcc(bytes: Uint8Array): Uint8Array {
     const payloadStart = start + startCodeLen;
     let payloadEnd = nextStart;
     
-    while (payloadEnd > payloadStart && bytes[payloadEnd - 1] === 0) {
-      payloadEnd--;
-    }
-    
     if (payloadEnd > payloadStart) {
       nalUnits.push(bytes.subarray(payloadStart, payloadEnd));
     }
@@ -143,9 +139,6 @@ function buildAvcDescription(bytes: Uint8Array): Uint8Array | null {
     
     const payloadStart = start + startCodeLen;
     let payloadEnd = nextStart;
-    while (payloadEnd > payloadStart && bytes[payloadEnd - 1] === 0) {
-      payloadEnd--;
-    }
     
     if (payloadEnd > payloadStart) {
       const nal = bytes.subarray(payloadStart, payloadEnd);
@@ -612,6 +605,8 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
   const [error, setError] = useState<string | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const [manualIp, setManualIp] = useState('');
+  const [wanClientId, setWanClientId] = useState(() => localStorage.getItem('lanshare_last_wan_client_id') || '');
+  const [wanPairingCode, setWanPairingCode] = useState('');
   const [streamConnected, setStreamConnected] = useState(false);
   const [cursorShape, setCursorShape] = useState('default');
   const [fileTransferring, setFileTransferring] = useState<string | null>(null);
@@ -1462,6 +1457,30 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
     handleConnect({ name: ip, address: ip, port }, true);
   };
 
+  const handleWanConnect = async () => {
+    const cleanClientId = wanClientId.replace(/\D/g, '');
+    if (cleanClientId.length !== 10) {
+      setError('Client ID must be exactly 10 digits.');
+      return;
+    }
+    if (wanPairingCode.length !== 6) {
+      setError('Pairing Code must be exactly 6 digits.');
+      return;
+    }
+    setError(null);
+    localStorage.setItem('lanshare_last_wan_client_id', wanClientId);
+
+    setConnectingHost({ name: 'WAN Host', address: 'ws_wan', port: 0 });
+    try {
+      await connectToHost({ name: 'WAN Host', address: 'ws_wan', port: 0 }, wanPairingCode, cleanClientId);
+    } catch {
+      setStreamConnected(false);
+      setError('Connection refused. Please check Client ID and pairing code.');
+      addToast('Connection Failed', 'Unable to reach the host session.', 'error');
+    }
+    setConnectingHost(null);
+  };
+
   const sendFile = async (file: File) => {
     setFileTransferring(file.name);
     setFileProgress(0);
@@ -1793,34 +1812,77 @@ export const Client: React.FC<ClientProps> = ({ onNavigate }) => {
                 </h3>
                 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                  <div style={{ display: 'flex', gap: '10px' }}>
-                    <input
-                      id="manual-ip-input"
-                      placeholder={connectionMode === 'wan' ? 'Enter 6-digit WAN pairing code (e.g. 955458)' : 'Enter LAN IP target (e.g. 192.168.1.50:45101)'}
-                      value={manualIp}
-                      onChange={e => setManualIp(e.target.value)}
-                      style={{ flex: 1 }}
-                    />
-                    <button className="btn btn-primary" onClick={handleManualConnect} style={{ padding: '0 24px' }}>
-                      Establish
-                    </button>
-                  </div>
-
-                  {connectionMode === 'lan' && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '4px' }}>
-                      <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-                        Connection Password / Pairing Code (Optional):
-                      </span>
-                      <input
-                        id="pairing-code-input"
-                        type="text"
-                        placeholder="Enter pairing code if host requires password"
-                        maxLength={32}
-                        value={pairingInput}
-                        onChange={e => setPairingInput(e.target.value)}
-                        style={{ fontSize: '1.1rem', textAlign: 'center', fontFamily: 'monospace', letterSpacing: '0.1em' }}
-                      />
-                    </div>
+                  {connectionMode === 'wan' ? (
+                    <>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                        <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                          Target Host Client ID:
+                        </span>
+                        <input
+                          id="wan-client-id-input"
+                          type="text"
+                          placeholder="e.g. 948-204-1849"
+                          value={wanClientId}
+                          onChange={e => {
+                            const raw = e.target.value.replace(/\D/g, '').slice(0, 10);
+                            let formatted = raw;
+                            if (raw.length > 6) {
+                              formatted = `${raw.slice(0, 3)}-${raw.slice(3, 6)}-${raw.slice(6)}`;
+                            } else if (raw.length > 3) {
+                              formatted = `${raw.slice(0, 3)}-${raw.slice(3)}`;
+                            }
+                            setWanClientId(formatted);
+                          }}
+                          style={{ fontSize: '1.1rem', textAlign: 'center', fontFamily: 'monospace', letterSpacing: '0.05em' }}
+                        />
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                        <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                          Session Pairing Code:
+                        </span>
+                        <input
+                          id="wan-pairing-code-input"
+                          type="text"
+                          placeholder="e.g. 050109"
+                          maxLength={6}
+                          value={wanPairingCode}
+                          onChange={e => setWanPairingCode(e.target.value.replace(/\D/g, ''))}
+                          style={{ fontSize: '1.1rem', textAlign: 'center', fontFamily: 'monospace', letterSpacing: '0.15em' }}
+                        />
+                      </div>
+                      <button className="btn btn-primary btn-lg" onClick={handleWanConnect} style={{ marginTop: '4px' }}>
+                        Connect to Remote Host
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <div style={{ display: 'flex', gap: '10px' }}>
+                        <input
+                          id="manual-ip-input"
+                          placeholder="Enter LAN IP target (e.g. 192.168.1.50:45101)"
+                          value={manualIp}
+                          onChange={e => setManualIp(e.target.value)}
+                          style={{ flex: 1 }}
+                        />
+                        <button className="btn btn-primary" onClick={handleManualConnect} style={{ padding: '0 24px' }}>
+                          Establish
+                        </button>
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '4px' }}>
+                        <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                          Connection Password / Pairing Code (Optional):
+                        </span>
+                        <input
+                          id="pairing-code-input"
+                          type="text"
+                          placeholder="Enter pairing code if host requires password"
+                          maxLength={32}
+                          value={pairingInput}
+                          onChange={e => setPairingInput(e.target.value)}
+                          style={{ fontSize: '1.1rem', textAlign: 'center', fontFamily: 'monospace', letterSpacing: '0.1em' }}
+                        />
+                      </div>
+                    </>
                   )}
 
                   {error && <p style={{ color: 'var(--danger)', fontSize: '0.8rem', margin: '4px 0 0 0' }}>{error}</p>}

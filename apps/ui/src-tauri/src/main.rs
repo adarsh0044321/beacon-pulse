@@ -365,6 +365,7 @@ async fn connect_to_host(
     address: String,
     port: u16,
     code: String,
+    client_id: Option<String>,
     tls: Option<bool>,
     state: State<'_, AppData>,
 ) -> Result<Value, String> {
@@ -383,6 +384,7 @@ async fn connect_to_host(
             "stream_port":  port,          // discovered port = CONTROL_PORT (45101)
             "recv_port":    CLIENT_RECV_PORT,
             "pairing_code": pairing_code,
+            "client_id":    client_id,
             "tls":          tls,
         }),
     )
@@ -421,6 +423,11 @@ async fn save_settings(settings: Value, _state: State<'_, AppData>) -> Result<()
     // Also write to Windows Registry under HKEY_CURRENT_USER\Software\Beacon
     #[cfg(windows)]
     {
+        if let Some(cid) = settings.get("client_id").and_then(Value::as_str) {
+            if cid.len() == 10 && cid.chars().all(|c| c.is_ascii_digit()) {
+                lanshare_service::registry::write_string("ClientID", cid);
+            }
+        }
         if let Some(bitrate) = settings.get("bitrate_kbps").and_then(Value::as_u64) {
             lanshare_service::registry::write_dword("Quality", bitrate as u32);
         }

@@ -61,6 +61,7 @@ pub enum UiCommand {
         stream_port: u16,
         recv_port: u16,
         pairing_code: Option<String>,
+        client_id: Option<String>,
         tls: Option<bool>,
     },
     #[cfg(feature = "player")]
@@ -751,6 +752,7 @@ async fn dispatch_cmd(
             stream_port,
             recv_port,
             pairing_code,
+            client_id,
             tls,
         } => {
             let mut resolved_host_ip = host_ip.clone();
@@ -760,21 +762,23 @@ async fn dispatch_cmd(
             let mut player_cipher = None;
             let mut resolved_pairing_code = pairing_code.clone();
 
-            // Check if it is a 6-digit WAN pairing code
-            let is_wan_code = host_ip.len() == 6 && host_ip.chars().all(|c| c.is_ascii_digit());
+            let is_wan = client_id.as_ref().map(|id| !id.is_empty()).unwrap_or(false);
 
-            if is_wan_code {
+            if is_wan {
+                let target_client_id = client_id.clone().unwrap_or_default();
+                let code = pairing_code.clone().unwrap_or_default();
                 if resolved_pairing_code.is_none() {
-                    resolved_pairing_code = Some(host_ip.clone());
+                    resolved_pairing_code = Some(code.clone());
                 }
-                info!("WAN connection requested via pairing code: {}. Connecting to signaling server...", host_ip);
+                info!("WAN connection requested for Host Client ID: {} with Pairing Code: {}. Connecting to signaling server...", target_client_id, code);
                 let signaling_url = crate::registry::read_string("SignalingServer")
                     .unwrap_or_else(|| "ws://127.0.0.1:45188".to_string());
 
                 let local_proxy_port = 45105;
                 match crate::network::signaling::run_player_signaling_loop(
                     signaling_url,
-                    host_ip.clone(),
+                    target_client_id,
+                    code,
                     local_proxy_port,
                     recv_port,
                 )
@@ -1266,6 +1270,9 @@ async fn dispatch_cmd(
             {
                 crate::registry::write_string("SignalingServer", signaling_server);
             }
+            if let Some(client_id) = settings.get("client_id").and_then(|v| v.as_str()) {
+                crate::registry::write_string("ClientID", client_id);
+            }
 
             // Save to %APPDATA%\Beacon\settings.json
             if let Ok(appdata) = std::env::var("APPDATA") {
@@ -1396,6 +1403,7 @@ async fn dispatch_cmd(
                     "SignalingServer",
                     "ws://127.0.0.1:45188",
                 ),
+                ("client_id", "ClientID", ""),
             ];
 
             for (field_name, reg_key, default_str) in str_keys.iter() {
@@ -1441,6 +1449,43 @@ async fn dispatch_cmd(
                     }
                 }
                 settings_map.insert(field_name.to_string(), final_val);
+            }
+
+            let client_id_val = settings_map
+                .get("client_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if client_id_val.len() != 10 || !client_id_val.chars().all(|c| c.is_ascii_digit()) {
+                let new_id = format!("{:010}", rand::random::<u64>() % 10_000_000_000);
+                let _ = crate::registry::write_string("ClientID", &new_id);
+                settings_map.insert(
+                    "client_id".to_string(),
+                    serde_json::Value::String(new_id.clone()),
+                );
+                if let Some(ref mut obj) = loaded_json {
+                    obj.insert("client_id".to_string(), serde_json::Value::String(new_id));
+                    if let Ok(appdata) = std::env::var("APPDATA") {
+                        let file_path = std::path::PathBuf::from(appdata)
+                            .join("Beacon")
+                            .join("settings.json");
+                        let _ = std::fs::write(
+                            file_path,
+                            serde_json::to_string_pretty(&obj).unwrap_or_default(),
+                        );
+                    }
+                } else {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("client_id".to_string(), serde_json::Value::String(new_id));
+                    if let Ok(appdata) = std::env::var("APPDATA") {
+                        let file_path = std::path::PathBuf::from(appdata)
+                            .join("Beacon")
+                            .join("settings.json");
+                        let _ = std::fs::write(
+                            file_path,
+                            serde_json::to_string_pretty(&obj).unwrap_or_default(),
+                        );
+                    }
+                }
             }
 
             let use_static_val = if let Some(ref json) = loaded_json {

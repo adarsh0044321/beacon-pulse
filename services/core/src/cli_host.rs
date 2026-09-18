@@ -44,11 +44,11 @@ fn hide_console_window() {
         fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
     }
     unsafe {
-        FreeConsole();
         let hwnd = GetConsoleWindow();
         if !hwnd.is_null() {
             ShowWindow(hwnd, 0); // SW_HIDE = 0
         }
+        FreeConsole();
     }
 }
 

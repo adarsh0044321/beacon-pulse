@@ -218,6 +218,8 @@ class BeaconSetup {
     File.WriteAllBytes(Path.Combine(dir, "beacon.exe"), GetRes("beacon.exe"));
     Msg("Writing beacon-watchdog.exe ...");
     File.WriteAllBytes(Path.Combine(dir, "beacon-watchdog.exe"), GetRes("beacon-watchdog.exe"));
+    Msg("Writing icon.ico ...");
+    try { File.WriteAllBytes(Path.Combine(dir, "icon.ico"), GetRes("icon.ico")); } catch { }
 
     // ── Step 5: Firewall rules ───────────────────────────────────────────
     Msg("Configuring Windows Firewall...");
@@ -245,9 +247,10 @@ class BeaconSetup {
     string lnk = Path.Combine(
       Environment.GetFolderPath(Environment.SpecialFolder.Desktop),
       "Beacon.lnk");
+    string iconPath = Path.Combine(dir, "icon.ico");
     string ps = "$s=(New-Object -COM WScript.Shell).CreateShortcut('" + lnk + "');"
       + "$s.TargetPath='" + uiExe + "';$s.WorkingDirectory='" + dir + "';"
-      + "$s.Description='Beacon - LAN Screen Sharing';$s.Save()";
+      + "$s.IconLocation='" + iconPath + "';$s.Description='Beacon - LAN Screen Sharing';$s.Save()";
     try {
       var _q = Process.Start(new ProcessStartInfo("powershell") {
         Arguments = "-NoProfile -ExecutionPolicy Bypass -Command \"" + ps + "\"",

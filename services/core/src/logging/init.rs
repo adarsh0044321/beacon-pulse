@@ -11,7 +11,7 @@ use anyhow::Result;
 use std::path::PathBuf;
 use tracing_appender::{non_blocking, rolling};
 use tracing_subscriber::{
-    fmt::{self, format::FmtSpan},
+    fmt,
     layer::SubscriberExt,
     util::SubscriberInitExt,
     EnvFilter, Layer,

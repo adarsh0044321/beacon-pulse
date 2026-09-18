@@ -204,6 +204,8 @@ class PulseSetup {
     // ── Step 4: Extract binaries ─────────────────────────────────────────
     Msg("Writing pulse.exe ...");
     File.WriteAllBytes(Path.Combine(dir, "pulse.exe"), GetRes("pulse.exe"));
+    Msg("Writing icon.ico ...");
+    try { File.WriteAllBytes(Path.Combine(dir, "icon.ico"), GetRes("icon.ico")); } catch { }
 
     // ── Step 4.5: Firewall rules ──────────────────────────────────────────
     Msg("Configuring Windows Firewall...");
@@ -229,9 +231,10 @@ class PulseSetup {
     string lnk = Path.Combine(
       Environment.GetFolderPath(Environment.SpecialFolder.Desktop),
       "Pulse Player.lnk");
+    string iconPath = Path.Combine(dir, "icon.ico");
     string ps = "$s=(New-Object -COM WScript.Shell).CreateShortcut('" + lnk + "');"
       + "$s.TargetPath='" + uiExe + "';$s.WorkingDirectory='" + dir + "';"
-      + "$s.Description='Pulse - LAN Screen Sharing Receiver';$s.Save()";
+      + "$s.IconLocation='" + iconPath + "';$s.Description='Pulse - LAN Screen Sharing Receiver';$s.Save()";
     try {
       var _q = Process.Start(new ProcessStartInfo("powershell") {
         Arguments = "-NoProfile -ExecutionPolicy Bypass -Command \"" + ps + "\"",
@@ -249,7 +252,7 @@ class PulseSetup {
     string smLnk = Path.Combine(smDir, "Pulse Player.lnk");
     string smPs = "$s=(New-Object -COM WScript.Shell).CreateShortcut('" + smLnk + "');"
       + "$s.TargetPath='" + uiExe + "';$s.WorkingDirectory='" + dir + "';"
-      + "$s.Description='Pulse - LAN Screen Sharing Receiver';$s.Save()";
+      + "$s.IconLocation='" + iconPath + "';$s.Description='Pulse - LAN Screen Sharing Receiver';$s.Save()";
     try {
       var _q = Process.Start(new ProcessStartInfo("powershell") {
         Arguments = "-NoProfile -ExecutionPolicy Bypass -Command \"" + smPs + "\"",

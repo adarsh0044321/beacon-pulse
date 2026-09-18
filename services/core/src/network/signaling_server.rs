@@ -13,6 +13,7 @@ struct Session {
     host_tx: Option<Tx>,
     host_proxy_tx: Option<Tx>,
     player_tx: Option<Tx>,
+    pairing_code: String,
     token: String,
     created_at: std::time::Instant,
     used: bool,
@@ -77,7 +78,7 @@ async fn handle_connection(
         }
     });
 
-    let mut current_code: Option<String> = None;
+    let mut current_client_id: Option<String> = None;
     let mut current_role: Option<String> = None;
 
     while let Some(msg_result) = ws_read.next().await {
@@ -89,18 +90,25 @@ async fn handle_connection(
 
                 match msg_type {
                     "register_host" => {
-                        if let Some(code) = data.get("pairing_code").and_then(|v| v.as_str()) {
+                        let client_id =
+                            data.get("client_id").and_then(|v| v.as_str()).unwrap_or("");
+                        let code = data
+                            .get("pairing_code")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if !client_id.is_empty() && !code.is_empty() {
                             let token = uuid::Uuid::new_v4().to_string();
                             let session = Session {
                                 host_tx: Some(tx.clone()),
                                 host_proxy_tx: None,
                                 player_tx: None,
+                                pairing_code: code.to_string(),
                                 token: token.clone(),
                                 created_at: std::time::Instant::now(),
                                 used: false,
                             };
-                            sessions.insert(code.to_string(), session);
-                            current_code = Some(code.to_string());
+                            sessions.insert(client_id.to_string(), session);
+                            current_client_id = Some(client_id.to_string());
                             current_role = Some("host".to_string());
 
                             let _ = tx.send(tokio_tungstenite::tungstenite::Message::Text(
@@ -112,13 +120,40 @@ async fn handle_connection(
                                 .to_string()
                                 .into(),
                             ));
-                            info!("Host registered pairing code {} from {}", code, peer_addr);
+                            info!(
+                                "Host registered Client ID {} with pairing code {} from {}",
+                                client_id, code, peer_addr
+                            );
+                        } else {
+                            let _ = tx.send(tokio_tungstenite::tungstenite::Message::Text(
+                                json!({
+                                    "type": "registration_failed",
+                                    "reason": "Missing client_id or pairing_code"
+                                })
+                                .to_string()
+                                .into(),
+                            ));
                         }
                     }
                     "register_player" => {
-                        if let Some(code) = data.get("pairing_code").and_then(|v| v.as_str()) {
-                            if let Some(mut session) = sessions.get_mut(code) {
-                                if session.used || session.player_tx.is_some() {
+                        let client_id =
+                            data.get("client_id").and_then(|v| v.as_str()).unwrap_or("");
+                        let code = data
+                            .get("pairing_code")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if !client_id.is_empty() && !code.is_empty() {
+                            if let Some(mut session) = sessions.get_mut(client_id) {
+                                if session.pairing_code != code {
+                                    let _ = tx.send(tokio_tungstenite::tungstenite::Message::Text(
+                                        json!({
+                                            "type": "registration_failed",
+                                            "reason": "Invalid pairing code"
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ));
+                                } else if session.used || session.player_tx.is_some() {
                                     let _ = tx.send(tokio_tungstenite::tungstenite::Message::Text(
                                         json!({
                                             "type": "registration_failed",
@@ -129,7 +164,7 @@ async fn handle_connection(
                                     ));
                                 } else {
                                     session.player_tx = Some(tx.clone());
-                                    current_code = Some(code.to_string());
+                                    current_client_id = Some(client_id.to_string());
                                     current_role = Some("player".to_string());
                                     let _ = tx.send(tokio_tungstenite::tungstenite::Message::Text(
                                         json!({
@@ -140,25 +175,34 @@ async fn handle_connection(
                                         .into(),
                                     ));
                                     info!(
-                                        "Player registered pairing code {} from {}",
-                                        code, peer_addr
+                                        "Player registered for Client ID {} with pairing code {} from {}",
+                                        client_id, code, peer_addr
                                     );
                                 }
                             } else {
                                 let _ = tx.send(tokio_tungstenite::tungstenite::Message::Text(
                                     json!({
                                         "type": "registration_failed",
-                                        "reason": "Pairing code not found"
+                                        "reason": "Client ID not found"
                                     })
                                     .to_string()
                                     .into(),
                                 ));
                             }
+                        } else {
+                            let _ = tx.send(tokio_tungstenite::tungstenite::Message::Text(
+                                json!({
+                                    "type": "registration_failed",
+                                    "reason": "Missing client_id or pairing_code"
+                                })
+                                .to_string()
+                                .into(),
+                            ));
                         }
                     }
                     "offer" => {
-                        if let Some(ref code) = current_code {
-                            if let Some(session) = sessions.get(code) {
+                        if let Some(ref client_id) = current_client_id {
+                            if let Some(session) = sessions.get(client_id) {
                                 if let Some(ref host_tx) = session.host_tx {
                                     let _ = host_tx.send(
                                         tokio_tungstenite::tungstenite::Message::Text(
@@ -178,15 +222,15 @@ async fn handle_connection(
                     }
                     "answer" => {
                         if let Some(token) = data.get("session_token").and_then(|v| v.as_str()) {
-                            let mut code_found = None;
+                            let mut client_id_found = None;
                             for r in sessions.iter() {
                                 if r.value().token == token {
-                                    code_found = Some(r.key().clone());
+                                    client_id_found = Some(r.key().clone());
                                     break;
                                 }
                             }
-                            if let Some(code) = code_found {
-                                if let Some(mut session) = sessions.get_mut(&code) {
+                            if let Some(client_id) = client_id_found {
+                                if let Some(mut session) = sessions.get_mut(&client_id) {
                                     if let Some(ref player_tx) = session.player_tx {
                                         let _ = player_tx.send(
                                             tokio_tungstenite::tungstenite::Message::Text(
@@ -201,7 +245,7 @@ async fn handle_connection(
                                         );
                                         session.host_proxy_tx = Some(tx.clone());
                                         session.used = true;
-                                        current_code = Some(code.clone());
+                                        current_client_id = Some(client_id.clone());
                                         current_role = Some("host_proxy".to_string());
                                     }
                                 }
@@ -213,8 +257,8 @@ async fn handle_connection(
                     }
                     _ => {
                         // Proxy standard binary/text message packets between host_proxy and player
-                        if let Some(ref code) = current_code {
-                            if let Some(session) = sessions.get(code) {
+                        if let Some(ref client_id) = current_client_id {
+                            if let Some(session) = sessions.get(client_id) {
                                 let target_tx = if current_role.as_deref() == Some("player") {
                                     session.host_proxy_tx.as_ref()
                                 } else {
@@ -232,8 +276,8 @@ async fn handle_connection(
             } else {
                 // If it is not valid JSON, it is a raw base64 proxy data packet.
                 // Proxy standard text/binary data packets directly between host_proxy and player.
-                if let Some(ref code) = current_code {
-                    if let Some(session) = sessions.get(code) {
+                if let Some(ref client_id) = current_client_id {
+                    if let Some(session) = sessions.get(client_id) {
                         let target_tx = if current_role.as_deref() == Some("player") {
                             session.host_proxy_tx.as_ref()
                         } else {
@@ -249,8 +293,8 @@ async fn handle_connection(
             }
         } else if msg.is_binary() {
             // Binary proxying
-            if let Some(ref code) = current_code {
-                if let Some(session) = sessions.get(code) {
+            if let Some(ref client_id) = current_client_id {
+                if let Some(session) = sessions.get(client_id) {
                     let target_tx = if current_role.as_deref() == Some("player") {
                         session.host_proxy_tx.as_ref()
                     } else {
@@ -258,7 +302,7 @@ async fn handle_connection(
                     };
                     if let Some(target) = target_tx {
                         let _ = target.send(tokio_tungstenite::tungstenite::Message::Binary(
-                            msg.into_data().into(),
+                            msg.into_data(),
                         ));
                     }
                 }
@@ -267,17 +311,17 @@ async fn handle_connection(
     }
 
     // Cleanup session on disconnect
-    if let Some(ref code) = current_code {
+    if let Some(ref client_id) = current_client_id {
         if let Some(role) = current_role {
             info!(
-                "Signaling connection closed for role {} under code {}",
-                role, code
+                "Signaling connection closed for role {} under Client ID {}",
+                role, client_id
             );
             if role == "host" {
-                sessions.remove(code);
-                info!("Evicted active pairing code session {}", code);
+                sessions.remove(client_id);
+                info!("Evicted active host session for Client ID {}", client_id);
             } else if role == "player" {
-                if let Some(mut session) = sessions.get_mut(code) {
+                if let Some(mut session) = sessions.get_mut(client_id) {
                     session.player_tx = None;
                     if let Some(ref host_tx) = session.host_tx {
                         let _ = host_tx.send(tokio_tungstenite::tungstenite::Message::Text(
@@ -286,7 +330,7 @@ async fn handle_connection(
                     }
                 }
             } else if role == "host_proxy" {
-                if let Some(mut session) = sessions.get_mut(code) {
+                if let Some(mut session) = sessions.get_mut(client_id) {
                     session.host_proxy_tx = None;
                 }
             }

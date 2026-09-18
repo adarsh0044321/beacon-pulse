@@ -36,16 +36,16 @@ export const Home: React.FC<HomeProps> = ({ onNavigate }) => {
       >
         {/* Logo Section */}
         <div style={{ textAlign: 'center' }}>
-          <div 
+          <img 
+            src="/logo.png"
+            alt="Beacon & Pulse Logo"
             style={{ 
-              fontSize: '4.5rem', 
+              height: '80px',
               marginBottom: '16px',
               filter: 'drop-shadow(0 0 15px rgba(59, 130, 246, 0.45))',
               animation: 'logoPulse 3s ease-in-out infinite alternate'
             }}
-          >
-            🚀
-          </div>
+          />
           <h1 style={{ fontSize: '2.4rem', fontWeight: 800 }}>Beacon & Pulse</h1>
           <p style={{ marginTop: '8px', fontSize: '0.95rem', color: 'var(--text-secondary)' }}>
             Ultra-low latency LAN remote streaming and control

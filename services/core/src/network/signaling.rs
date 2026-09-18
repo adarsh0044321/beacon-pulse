@@ -17,9 +17,11 @@ use super::{Candidate, CandidateType};
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SignalingMessage {
     RegisterHost {
+        client_id: String,
         pairing_code: String,
     },
     RegisterPlayer {
+        client_id: String,
         pairing_code: String,
     },
     RegistrationSuccess {
@@ -245,7 +247,18 @@ pub async fn run_host_signaling_loop(
                 let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
                 // Register as host
+                let client_id_raw = crate::registry::read_string("ClientID").unwrap_or_default();
+                let client_id = if client_id_raw.len() == 10
+                    && client_id_raw.chars().all(|c| c.is_ascii_digit())
+                {
+                    client_id_raw
+                } else {
+                    let new_id = format!("{:010}", rand::random::<u64>() % 10_000_000_000);
+                    let _ = crate::registry::write_string("ClientID", &new_id);
+                    new_id
+                };
                 let reg = SignalingMessage::RegisterHost {
+                    client_id,
                     pairing_code: pairing_code.clone(),
                 };
                 let reg_msg = serde_json::to_string(&reg)?;
@@ -284,7 +297,6 @@ pub async fn run_host_signaling_loop(
                     }
                 });
 
-                let mut error_occurred = false;
                 while let Some(msg_res) = ws_rx.next().await {
                     // Check if loop should terminate
                     if state.host_session.lock().await.is_none() {
@@ -303,7 +315,6 @@ pub async fn run_host_signaling_loop(
                         }
                         Err(e) => {
                             error!("Error receiving from signaling server: {}", e);
-                            error_occurred = true;
                             break;
                         }
                         _ => continue,
@@ -329,7 +340,6 @@ pub async fn run_host_signaling_loop(
                         }
                         SignalingMessage::RegistrationFailed { reason } => {
                             error!(reason = %reason, "Signaling registration rejected");
-                            error_occurred = true;
                             break;
                         }
                         SignalingMessage::Offer {
@@ -511,12 +521,14 @@ pub struct PlayerWanSetup {
 /// It swaps SDP offers and answers, performs NAT traversal, and forwards the control traffic.
 pub async fn run_player_signaling_loop(
     signaling_url: String,
+    client_id: String,
     pairing_code: String,
     local_proxy_port: u16,
     recv_port: u16,
 ) -> Result<PlayerWanSetup> {
     info!(
         signaling_url = %signaling_url,
+        client_id = %client_id,
         pairing_code = %pairing_code,
         "Starting player signaling WebSocket connection"
     );
@@ -582,6 +594,7 @@ pub async fn run_player_signaling_loop(
     );
 
     let s_url = signaling_url.clone();
+    let c_id = client_id.clone();
     let p_code = pairing_code.clone();
 
     // 4. Spawn background task to run the handshake proxy
@@ -620,6 +633,7 @@ pub async fn run_player_signaling_loop(
 
         // Register as player
         let reg = SignalingMessage::RegisterPlayer {
+            client_id: c_id,
             pairing_code: p_code,
         };
         if let Ok(reg_msg) = serde_json::to_string(&reg) {

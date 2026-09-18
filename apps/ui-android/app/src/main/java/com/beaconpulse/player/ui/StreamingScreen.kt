@@ -34,6 +34,7 @@ fun StreamingScreen(
     hostIps: List<String>,
     controlPort: Int,
     pairingCode: String?,
+    targetClientId: String? = null,
     onDisconnect: () -> Unit
 ) {
     val context = LocalContext.current
@@ -475,53 +476,95 @@ fun StreamingScreen(
                             val activeDecoder = H264Decoder(holder.surface)
                             decoder = activeDecoder
 
-                            // Start multi-IP parallel connection manager
-                            val conn = MultiIpConnector(
-                                ips = hostIps,
-                                port = controlPort,
-                                pairingCode = pairingCode,
-                                callback = object : NetworkClient.NetworkCallback {
-                                    override fun onConnected(actualUdpPort: Int) {
-                                        connectionStatus = "Connected"
-                                    }
+                             if (!targetClientId.isNullOrEmpty()) {
+                                 // WAN Mode
+                                 val signalingUrl = hostIps.firstOrNull() ?: ""
+                                 val client = NetworkClient(
+                                     hostIp = signalingUrl,
+                                     controlPort = 0,
+                                     callback = object : NetworkClient.NetworkCallback {
+                                         override fun onConnected(actualUdpPort: Int) {
+                                             connectionStatus = "Connected"
+                                         }
 
-                                    override fun onFrameReady(frame: CompleteFrame) {
-                                        activeDecoder.configure(frame.width.toInt(), frame.height.toInt())
-                                        activeDecoder.decode(frame.data, frame.timestampUs)
-                                        
-                                        // Update FPS stats locally
-                                        frameCount++
-                                        val now = System.currentTimeMillis()
-                                        if (now - lastFpsCalculationTime >= 1000) {
-                                            val fps = frameCount
-                                            statsText = "Latency: --ms  |  FPS: $fps"
-                                            frameCount = 0
-                                            lastFpsCalculationTime = now
-                                        }
-                                    }
+                                         override fun onFrameReady(frame: CompleteFrame) {
+                                             activeDecoder.configure(frame.width.toInt(), frame.height.toInt())
+                                             activeDecoder.decode(frame.data, frame.timestampUs)
+                                             
+                                             frameCount++
+                                             val now = System.currentTimeMillis()
+                                             if (now - lastFpsCalculationTime >= 1000) {
+                                                 val fps = frameCount
+                                                 statsText = "Latency: --ms  |  FPS: $fps"
+                                                 frameCount = 0
+                                                 lastFpsCalculationTime = now
+                                             }
+                                         }
 
-                                    override fun onDisconnected(reason: String) {
-                                        connectionStatus = "Disconnected"
-                                        Toast.makeText(context, "Disconnected: $reason", Toast.LENGTH_LONG).show()
-                                        onDisconnect()
-                                    }
+                                         override fun onDisconnected(reason: String) {
+                                             connectionStatus = "Disconnected"
+                                             Toast.makeText(context, "Disconnected: $reason", Toast.LENGTH_LONG).show()
+                                             onDisconnect()
+                                         }
 
-                                    override fun getPairingCode(): String? {
-                                        return pairingCode
-                                    }
-                                }
-                            )
-                            connector = conn
-                            conn.start(
-                                onSuccess = { client ->
-                                    activeClient = client
-                                },
-                                onFailure = { errorMsg ->
-                                    connectionStatus = "Failed"
-                                    Toast.makeText(context, errorMsg, Toast.LENGTH_LONG).show()
-                                    onDisconnect()
-                                }
-                            )
+                                         override fun getPairingCode(): String? {
+                                             return pairingCode
+                                         }
+                                     },
+                                     targetClientId = targetClientId,
+                                     pairingCode = pairingCode
+                                 )
+                                 activeClient = client
+                                 client.start()
+                             } else {
+                                 // LAN Mode: Start multi-IP parallel connection manager
+                                 val conn = MultiIpConnector(
+                                     ips = hostIps,
+                                     port = controlPort,
+                                     pairingCode = pairingCode,
+                                     callback = object : NetworkClient.NetworkCallback {
+                                         override fun onConnected(actualUdpPort: Int) {
+                                             connectionStatus = "Connected"
+                                         }
+
+                                         override fun onFrameReady(frame: CompleteFrame) {
+                                             activeDecoder.configure(frame.width.toInt(), frame.height.toInt())
+                                             activeDecoder.decode(frame.data, frame.timestampUs)
+                                             
+                                             // Update FPS stats locally
+                                             frameCount++
+                                             val now = System.currentTimeMillis()
+                                             if (now - lastFpsCalculationTime >= 1000) {
+                                                 val fps = frameCount
+                                                 statsText = "Latency: --ms  |  FPS: $fps"
+                                                 frameCount = 0
+                                                 lastFpsCalculationTime = now
+                                             }
+                                         }
+
+                                         override fun onDisconnected(reason: String) {
+                                             connectionStatus = "Disconnected"
+                                             Toast.makeText(context, "Disconnected: $reason", Toast.LENGTH_LONG).show()
+                                             onDisconnect()
+                                         }
+
+                                         override fun getPairingCode(): String? {
+                                             return pairingCode
+                                         }
+                                     }
+                                 )
+                                 connector = conn
+                                 conn.start(
+                                     onSuccess = { client ->
+                                         activeClient = client
+                                     },
+                                     onFailure = { errorMsg ->
+                                         connectionStatus = "Failed"
+                                         Toast.makeText(context, errorMsg, Toast.LENGTH_LONG).show()
+                                         onDisconnect()
+                                     }
+                                 )
+                             }
                         }
 
                         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}

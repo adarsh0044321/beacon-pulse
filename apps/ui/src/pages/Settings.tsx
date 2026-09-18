@@ -359,6 +359,45 @@ export const Settings: React.FC<SettingsProps> = ({ onNavigate }) => {
         </div>
 
         {mode !== 'player' && (
+          <div className="card">
+            <h3 style={{ borderBottom: '1px solid var(--border)', paddingBottom: '6px', marginBottom: '10px' }}>WAN Identity (Client ID)</h3>
+            <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginBottom: '12px' }}>
+              Your static 10-digit Client ID acts as your host address for remote connections over wide-area networks (WAN).
+            </p>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+              <input
+                id="input-client-id"
+                type="text"
+                readOnly
+                value={(s.client_id || '').replace(/(\d{3})(\d{3})(\d{4})/, '$1-$2-$3')}
+                style={{ fontSize: '1.2rem', fontWeight: 650, letterSpacing: '0.05em', fontFamily: 'monospace', maxWidth: '200px', background: 'rgba(0,0,0,0.2)' }}
+              />
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => {
+                  navigator.clipboard.writeText(s.client_id);
+                  addToast('Copied', 'Client ID copied to clipboard.', 'success');
+                }}
+              >
+                Copy
+              </button>
+              <button
+                type="button"
+                className="btn id-btn-regenerate btn-ghost btn-sm"
+                onClick={() => {
+                  const newId = Math.floor(1000000000 + Math.random() * 9000000000).toString();
+                  s.setClientId(newId);
+                  addToast('Regenerated', 'New 10-digit Client ID generated. Save settings to persist.', 'info');
+                }}
+              >
+                Regenerate
+              </button>
+            </div>
+          </div>
+        )}
+
+        {mode !== 'player' && (
           <>
             {/* Security & Encryption */}
             <div className="card">

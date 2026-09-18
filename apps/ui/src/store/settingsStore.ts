@@ -20,6 +20,7 @@ interface Settings {
   tls_enabled: boolean;
   adaptive_bitrate_enabled: boolean;
   signaling_server: string;
+  client_id: string;
 
   // Actions
   setBitrate: (kbps: number) => void;
@@ -37,6 +38,7 @@ interface Settings {
   toggleTls: () => void;
   toggleAdaptiveBitrate: () => void;
   setSignalingServer: (url: string) => void;
+  setClientId: (id: string) => void;
   save: () => Promise<void>;
   load: () => Promise<void>;
 }
@@ -57,6 +59,7 @@ export const useSettingsStore = create<Settings>((set, get) => ({
   tls_enabled: false,
   adaptive_bitrate_enabled: true,
   signaling_server: 'ws://127.0.0.1:45188',
+  client_id: '',
 
   setBitrate: (kbps) => set({ bitrate_kbps: kbps }),
   setFps: (fps) => set({ fps }),
@@ -73,6 +76,7 @@ export const useSettingsStore = create<Settings>((set, get) => ({
   toggleTls: () => set(s => ({ tls_enabled: !s.tls_enabled })),
   toggleAdaptiveBitrate: () => set(s => ({ adaptive_bitrate_enabled: !s.adaptive_bitrate_enabled })),
   setSignalingServer: (signaling_server) => set({ signaling_server }),
+  setClientId: (client_id) => set({ client_id }),
 
   save: async () => {
     const s = get();
@@ -93,6 +97,7 @@ export const useSettingsStore = create<Settings>((set, get) => ({
         tls_enabled: s.tls_enabled,
         adaptive_bitrate_enabled: s.adaptive_bitrate_enabled,
         signaling_server: s.signaling_server,
+        client_id: s.client_id,
       }
     });
   },
@@ -109,7 +114,7 @@ export const useSettingsStore = create<Settings>((set, get) => ({
         'clipboard_enabled', 'allow_input_control', 'start_with_windows',
         'unattended_mode', 'unattended_pin', 'indicator_mode',
         'use_static_code', 'static_code', 'tls_enabled', 'adaptive_bitrate_enabled',
-        'signaling_server',
+        'signaling_server', 'client_id',
       ] as const;
       const safe: Record<string, unknown> = {};
       for (const key of safeKeys) {
@@ -117,9 +122,20 @@ export const useSettingsStore = create<Settings>((set, get) => ({
           safe[key] = raw[key];
         }
       }
+      const existingId = safe.client_id as string | undefined;
+      if (!existingId || existingId.length !== 10 || !/^\d+$/.test(existingId)) {
+        const generated = Math.floor(1000000000 + Math.random() * 9000000000).toString();
+        safe.client_id = generated;
+        setTimeout(() => get().save(), 200);
+      }
       set(safe as Partial<Settings>);
     } catch (e) {
       console.warn('No saved settings found, using defaults');
+      if (!get().client_id) {
+        const generated = Math.floor(1000000000 + Math.random() * 9000000000).toString();
+        set({ client_id: generated });
+        setTimeout(() => get().save(), 200);
+      }
     }
   },
 }));

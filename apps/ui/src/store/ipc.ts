@@ -227,6 +227,7 @@ export async function invoke<T>(cmd: string, args?: any): Promise<T> {
         stream_port: args.port,
         recv_port: 45102,
         pairing_code: args.code || null,
+        client_id: args.client_id || null,
         tls: args.tls || false
       };
       break;

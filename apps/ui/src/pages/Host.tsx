@@ -10,6 +10,7 @@ import type { Page } from '../App';
 import { useSessionStore, type WindowInfo } from '../store/sessionStore';
 import { useToastStore } from '../store/toastStore';
 import { DebugOverlay } from '../components/DebugOverlay';
+import { useSettingsStore } from '../store/settingsStore';
 
 interface HostProps { onNavigate: (p: Page) => void; }
 
@@ -22,6 +23,12 @@ interface ParsedLog {
 }
 
 export const Host: React.FC<HostProps> = ({ onNavigate }) => {
+  const settings = useSettingsStore();
+
+  useEffect(() => {
+    settings.load().catch(console.error);
+  }, []);
+
   const {
     availableWindows, windowsLoading, fetchWindows,
     availableMonitors, monitorsLoading, fetchMonitors,
@@ -88,7 +95,8 @@ export const Host: React.FC<HostProps> = ({ onNavigate }) => {
       const payload = JSON.stringify({
         ips: hostIps,
         port: 45101,
-        code: pairingCode
+        code: pairingCode,
+        client_id: settings.client_id
       });
       QRCode.toCanvas(node, payload, {
         width: 120,
@@ -99,7 +107,7 @@ export const Host: React.FC<HostProps> = ({ onNavigate }) => {
         }
       }).catch(console.error);
     }
-  }, [pairingCode, hostIps]);
+  }, [pairingCode, hostIps, settings.client_id]);
   
   // Real-time logs state
   const [logs, setLogs] = useState<string[]>([]);
@@ -846,6 +854,13 @@ export const Host: React.FC<HostProps> = ({ onNavigate }) => {
                     <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                       <h3 style={{ borderBottom: '1px solid var(--border)', paddingBottom: '6px' }}>Streaming Session</h3>
                       
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.85rem' }}>
+                        <span style={{ color: 'var(--text-secondary)' }}>Host Client ID:</span>
+                        <span style={{ color: '#fff', fontWeight: 700, fontFamily: 'monospace' }}>
+                          {(settings.client_id || 'Generating...').replace(/(\d{3})(\d{3})(\d{4})/, '$1-$2-$3')}
+                        </span>
+                      </div>
+
                       <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.85rem' }}>
                         <span style={{ color: 'var(--text-secondary)' }}>Host Local IPs:</span>
                         <span style={{ color: '#fff', fontWeight: 600, fontFamily: 'monospace', fontSize: '0.78rem' }}>

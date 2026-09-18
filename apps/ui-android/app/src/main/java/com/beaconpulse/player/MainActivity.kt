@@ -18,7 +18,7 @@ import com.beaconpulse.player.ui.StreamingScreen
 
 sealed class Screen {
     object Dashboard : Screen()
-    data class Streaming(val ips: List<String>, val port: Int, val pairingCode: String?) : Screen()
+    data class Streaming(val ips: List<String>, val port: Int, val pairingCode: String?, val targetClientId: String? = null) : Screen()
 }
 
 class MainActivity : ComponentActivity() {
@@ -48,8 +48,8 @@ class MainActivity : ComponentActivity() {
                     when (val screen = currentScreen) {
                         is Screen.Dashboard -> {
                             DashboardScreen(
-                                onConnect = { ips, port, pairingCode ->
-                                    currentScreen = Screen.Streaming(ips, port, pairingCode)
+                                onConnect = { ips, port, pairingCode, targetClientId ->
+                                    currentScreen = Screen.Streaming(ips, port, pairingCode, targetClientId)
                                 }
                             )
                         }
@@ -58,6 +58,7 @@ class MainActivity : ComponentActivity() {
                                 hostIps = screen.ips,
                                 controlPort = screen.port,
                                 pairingCode = screen.pairingCode,
+                                targetClientId = screen.targetClientId,
                                 onDisconnect = {
                                     currentScreen = Screen.Dashboard
                                 }
