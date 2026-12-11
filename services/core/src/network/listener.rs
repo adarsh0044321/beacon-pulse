@@ -214,6 +214,25 @@ where
                 }
             };
             let msg: ControlMessage = serde_json::from_str(&line)?;
+            if session_id.is_empty()
+                && !matches!(
+                    msg,
+                    ControlMessage::JoinRequest { .. } | ControlMessage::Disconnect { .. }
+                )
+            {
+                warn!(peer = %peer_addr, "Rejected unauthenticated ControlMessage before JoinRequest");
+                let reject = ControlMessage::JoinRejected {
+                    reason: "Authentication required".to_string(),
+                };
+                if let Ok(json) = serde_json::to_string(&reject) {
+                    let _ = writer_shared
+                        .lock()
+                        .await
+                        .write_all((json + "\n").as_bytes())
+                        .await;
+                }
+                return Ok(());
+            }
             match msg {
                 // ─── Handshake ───────────────────────────────────────────────────
                 ControlMessage::JoinRequest {

@@ -30,6 +30,8 @@ Pre-compiled production binaries and installers configured to run out-of-the-box
 
 *The complete changelog, release assets, and release verification records are available on the [Official GitHub Releases Page](https://github.com/adarsh0044321/beacon-pulse/releases).*
 
+> **Windows SmartScreen Note:** The standalone `.exe` installers are currently unsigned. If Windows Defender SmartScreen shows *"Windows protected your PC"*, click **More info → Run anyway**, or build directly from source using the instructions below.
+
 ---
 
 ## 📌 Overview & Problem Statement

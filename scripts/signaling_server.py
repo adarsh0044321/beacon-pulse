@@ -75,6 +75,14 @@ async def session_timeout_loop():
         for cid, reason in expired_sessions:
             await cleanup_session(cid, reason)
 
+SIGNALING_TYPES = {
+    "register_host",
+    "register_player",
+    "offer",
+    "answer",
+    "heartbeat",
+}
+
 async def handler(websocket, path="/"):
     logger.info(f"New connection established from {websocket.remote_address}")
     try:
@@ -83,7 +91,7 @@ async def handler(websocket, path="/"):
             data = None
             try:
                 data = json.loads(message)
-                if isinstance(data, dict) and "type" in data:
+                if isinstance(data, dict) and data.get("type") in SIGNALING_TYPES:
                     is_signaling_json = True
             except (json.JSONDecodeError, TypeError):
                 pass

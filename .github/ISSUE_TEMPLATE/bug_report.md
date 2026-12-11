@@ -1,28 +1,27 @@
 ---
-name: Bug report
-about: Create a report to help us improve Beacon & Pulse
-title: '[BUG] '
+name: Bug Report
+about: Report a crash, connection failure, or rendering glitch in Beacon or Pulse
+title: "[Bug]: "
 labels: bug
-assignees: ''
+assignees: ""
 ---
 
 **Describe the bug**
-A clear and concise description of what the bug is.
+A clear and concise description of what happened.
 
-**To Reproduce**
-Steps to reproduce the behavior:
-1. Start Host '...'
-2. Connect Client '...'
-3. Perform '...'
-4. See error
+**Environment**
+- Component: [Beacon Host / Pulse Desktop / Pulse Web UI / Pulse Android]
+- Version / Commit: [e.g., v1.2.0 or `8649ccc`]
+- OS & GPU: [e.g., Windows 11 23H2 + RTX 3060 / Android 14]
+- Network mode: [LAN / WAN / Localhost]
+
+**Steps to Reproduce**
+1. Start ...
+2. Connect using ...
+3. Observe ...
 
 **Expected behavior**
-A clear and concise description of what you expected to happen.
+What you expected to happen.
 
-**Screenshots/Logs**
-If applicable, add screenshots or paste the last few lines of `watchdog.log` or `host.log` to help explain your problem.
-
-**Environment (please complete the following information):**
- - OS: [e.g. Windows 10, Windows 11]
- - Version: [e.g. 1.0.0]
- - Network setup: [e.g. WiFi, Ethernet, direct connection]
+**Logs / Screenshots**
+If applicable, attach logs from `%APPDATA%\Beacon\logs\` (host) or screenshots.

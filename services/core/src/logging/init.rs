@@ -10,12 +10,9 @@
 use anyhow::Result;
 use std::path::PathBuf;
 use tracing_appender::{non_blocking, rolling};
-use tracing_subscriber::{
-    fmt,
-    layer::SubscriberExt,
-    util::SubscriberInitExt,
-    EnvFilter, Layer,
-};
+#[cfg(debug_assertions)]
+use tracing_subscriber::fmt::format::FmtSpan;
+use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer};
 
 // ── Log directory ─────────────────────────────────────────────────────────────
 
