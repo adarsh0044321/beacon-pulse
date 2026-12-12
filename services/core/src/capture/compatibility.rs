@@ -79,6 +79,7 @@ fn is_uwp_window(_hwnd: isize) -> bool {
 }
 
 /// Best capture backend for a given AppKind + OS state
+#[cfg(not(target_os = "macos"))]
 pub fn preferred_backend(kind: &AppKind, is_minimized: bool) -> super::CaptureBackend {
     use super::CaptureBackend::*;
 
@@ -110,4 +111,10 @@ pub fn preferred_backend(kind: &AppKind, is_minimized: bool) -> super::CaptureBa
             }
         }
     }
+}
+
+/// On macOS, ScreenCaptureKit is the only capture backend.
+#[cfg(target_os = "macos")]
+pub fn preferred_backend(_kind: &AppKind, _is_minimized: bool) -> super::CaptureBackend {
+    super::CaptureBackend::ScreenCaptureKit
 }

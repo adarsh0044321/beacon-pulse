@@ -1,9 +1,18 @@
 //! Remote input handler — receives mouse/keyboard events from client
-//! and injects them into the target HWND using Win32 SendInput.
+//! and injects them into the target HWND using Win32 SendInput (Windows)
+//! or CoreGraphics event taps (macOS).
 
 use crate::network::InputMsg;
 use anyhow::Result;
 
+#[cfg(target_os = "macos")]
+pub mod core_graphics;
+
+#[cfg(target_os = "macos")]
+use core_graphics::{
+    inject_key, inject_key_release, inject_mouse_button, inject_mouse_move, inject_mouse_scroll,
+    release_all_modifiers,
+};
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
@@ -425,7 +434,7 @@ pub fn release_all_modifiers() -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn inject_mouse_move(
     _x: f32,
     _y: f32,
@@ -436,7 +445,7 @@ fn inject_mouse_move(
 ) -> Result<()> {
     Ok(())
 }
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn inject_mouse_button(
     _b: u8,
     _p: bool,
@@ -449,19 +458,19 @@ fn inject_mouse_button(
 ) -> Result<()> {
     Ok(())
 }
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn inject_mouse_scroll(_d: f32) -> Result<()> {
     Ok(())
 }
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn inject_key(_vk: u16, _scan: u16, _pressed: bool, _is_extended: bool) -> Result<()> {
     Ok(())
 }
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn inject_key_release(_vk: u16, _scan: u16, _is_extended: bool) -> Result<()> {
     Ok(())
 }
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn release_all_modifiers() -> Result<()> {
     Ok(())
 }
@@ -555,12 +564,12 @@ pub fn write_clipboard_text(text: &str) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn read_clipboard_text() -> Option<String> {
     None
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn write_clipboard_text(_text: &str) -> bool {
     false
 }

@@ -4,6 +4,7 @@ pub mod capture_manager;
 pub mod compatibility;
 pub mod dda;
 pub mod display_list;
+pub mod screen_capture_kit;
 pub mod wgc;
 pub mod window_list;
 
@@ -99,6 +100,8 @@ pub enum CaptureBackend {
     DXShared,
     /// GDI/PrintWindow — universal fallback, works for minimized Win32 windows
     PrintWindow,
+    /// Apple ScreenCaptureKit — macOS display/window capture (macOS 12.3+)
+    ScreenCaptureKit,
 }
 
 pub trait WindowCapture: Send + Sync {

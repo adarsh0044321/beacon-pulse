@@ -16,8 +16,9 @@
 //! Emits CaptureEvent notifications so the IPC layer can inform the UI.
 
 use super::{
-    compatibility::preferred_backend, dda::DdaCapture, wgc::WgcCapture, AppKind, CaptureBackend,
-    CaptureEvent, CapturedFrame, WindowCapture, WindowInfo,
+    compatibility::preferred_backend, dda::DdaCapture, screen_capture_kit::ScreenCaptureKitCapture,
+    wgc::WgcCapture, AppKind, CaptureBackend, CaptureEvent, CapturedFrame, WindowCapture,
+    WindowInfo,
 };
 use crate::capture::window_list::{is_window_valid, list_visible_windows};
 #[cfg(windows)]
@@ -119,11 +120,31 @@ impl CaptureManager {
     }
 
     fn get_window_info(&self, hwnd: isize) -> Result<WindowInfo> {
-        let found = match list_visible_windows() {
-            Ok(wins) => wins.into_iter().find(|w| w.hwnd == hwnd),
-            Err(_) => None,
-        };
-        found.ok_or_else(|| anyhow!("Window hwnd {} not found or invisible", hwnd))
+        #[cfg(target_os = "macos")]
+        {
+            // macOS: enumerate shareable content lazily inside the SCK backend.
+            // Return a sensible default here; ScreenCaptureKitCapture::start
+            // resolves the real display/window dimensions from SCShareableContent.
+            return Ok(WindowInfo {
+                hwnd,
+                title: format!("window:{}", hwnd),
+                process_name: String::new(),
+                process_id: 0,
+                width: 1920,
+                height: 1080,
+                is_minimized: false,
+                app_kind: AppKind::Unknown,
+                suspends_render_when_minimized: false,
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let found = match list_visible_windows() {
+                Ok(wins) => wins.into_iter().find(|w| w.hwnd == hwnd),
+                Err(_) => None,
+            };
+            found.ok_or_else(|| anyhow!("Window hwnd {} not found or invisible", hwnd))
+        }
     }
 
     fn get_display_info(&self, hmonitor: isize) -> Result<WindowInfo> {
@@ -728,6 +749,7 @@ impl CaptureManager {
         let target = active.target.clone();
         let mut new_backend: Box<dyn WindowCapture> = match target_backend {
             CaptureBackend::WGC => Box::new(WgcCapture::new()),
+            CaptureBackend::ScreenCaptureKit => Box::new(ScreenCaptureKitCapture::new()),
             CaptureBackend::DDA | CaptureBackend::DXShared | CaptureBackend::PrintWindow => {
                 Box::new(DdaCapture::new())
             }
@@ -759,6 +781,7 @@ impl CaptureManager {
     fn try_next_fallback_idx(&mut self, idx: usize, failed: CaptureBackend) {
         let fallback_chain = [
             CaptureBackend::WGC,
+            CaptureBackend::ScreenCaptureKit,
             CaptureBackend::DDA,
             CaptureBackend::DXShared,
             CaptureBackend::PrintWindow,
@@ -775,6 +798,7 @@ impl CaptureManager {
             let target = active.target.clone();
             let mut nb: Box<dyn WindowCapture> = match backend {
                 CaptureBackend::WGC => Box::new(WgcCapture::new()),
+                CaptureBackend::ScreenCaptureKit => Box::new(ScreenCaptureKitCapture::new()),
                 _ => Box::new(DdaCapture::new()),
             };
             nb.set_scale(self.current_scale);
@@ -843,6 +867,7 @@ impl CaptureManager {
                     };
                     Box::new(cap)
                 }
+                CaptureBackend::ScreenCaptureKit => Box::new(ScreenCaptureKitCapture::new()),
                 _ => Box::new(DdaCapture::new()),
             };
             match capture.start(target.clone()) {

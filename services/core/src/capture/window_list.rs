@@ -148,7 +148,12 @@ pub fn is_window_valid(hwnd: isize) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::IsWindow;
         IsWindow(HWND(hwnd as *mut _)).as_bool()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = hwnd;
+        true
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     false
 }
 

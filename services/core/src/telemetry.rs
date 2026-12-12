@@ -53,6 +53,7 @@ pub enum BackendId {
     DDA = 2,
     DXShared = 3,
     PrintWindow = 4,
+    ScreenCaptureKit = 5,
 }
 
 impl FrameMetadata {

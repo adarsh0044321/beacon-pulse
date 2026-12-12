@@ -1,6 +1,7 @@
 pub mod gpu_device;
 pub mod hardware;
 pub mod software;
+pub mod videotoolbox;
 pub mod yuv;
 
 use anyhow::Result;
@@ -111,6 +112,32 @@ impl FallbackEncoder {
                 }
                 Err(e) => {
                     tracing::warn!("FallbackEncoder: No hardware encoder available: {}. Using software fallback.", e);
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            match videotoolbox::VtHardwareEncoder::new(config.clone()) {
+                Ok(enc) => {
+                    tracing::info!(
+                        name = %enc.name(),
+                        "FallbackEncoder: VideoToolbox hardware encoder selected initially"
+                    );
+                    crate::logging::metrics::METRICS
+                        .hw_encoder_active
+                        .store(4, std::sync::atomic::Ordering::Relaxed);
+                    return Self {
+                        inner: Box::new(enc),
+                        config,
+                        is_software: false,
+                    };
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "FallbackEncoder: No VideoToolbox encoder available: {}. Using software fallback.",
+                        e
+                    );
                 }
             }
         }

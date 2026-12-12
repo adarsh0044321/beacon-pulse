@@ -120,4 +120,13 @@ windows = { version = "0.58", features = [
 ] }
 windows-service = "0.7"
 
+# ── macOS host backends (ScreenCaptureKit + VideoToolbox + CoreGraphics) ──
+# These crates bind Apple frameworks and only compile on macOS targets.
+# They are intentionally excluded from Linux/Windows builds.
+[target.'cfg(target_os = "macos")'.dependencies]
+screencapturekit = { version = "12", features = ["macos_13_0"] }
+videotoolbox = "0.21"
+apple-cf = "0.12"
+core-graphics = "0.23"
+
 
