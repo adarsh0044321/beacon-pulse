@@ -143,6 +143,17 @@ pub async fn run_with_listener(state: Arc<AppState>, listener: TcpListener) -> R
     }
 }
 
+/// Pre-auth guard predicate: before `JoinRequest` completes, the only
+/// acceptable messages are `JoinRequest` itself and a graceful `Disconnect`.
+/// Everything else sent on an unauthenticated connection is rejected.
+fn should_reject_pre_auth(session_id: &str, msg: &ControlMessage) -> bool {
+    session_id.is_empty()
+        && !matches!(
+            msg,
+            ControlMessage::JoinRequest { .. } | ControlMessage::Disconnect { .. }
+        )
+}
+
 async fn handle_client<S>(stream: S, peer_addr: SocketAddr, state: Arc<AppState>) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -214,12 +225,7 @@ where
                 }
             };
             let msg: ControlMessage = serde_json::from_str(&line)?;
-            if session_id.is_empty()
-                && !matches!(
-                    msg,
-                    ControlMessage::JoinRequest { .. } | ControlMessage::Disconnect { .. }
-                )
-            {
+            if should_reject_pre_auth(&session_id, &msg) {
                 warn!(peer = %peer_addr, "Rejected unauthenticated ControlMessage before JoinRequest");
                 let reject = ControlMessage::JoinRejected {
                     reason: "Authentication required".to_string(),
@@ -1228,5 +1234,208 @@ async fn deregister_client(state: &AppState, session_id: &str) {
     if let Some(ref handle) = *hs {
         handle.remove_client(session_id);
         info!(session_id = %session_id, "Client deregistered from streamer");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::InputMsg;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    fn join_request() -> ControlMessage {
+        ControlMessage::JoinRequest {
+            client_id: "test-client".to_string(),
+            display_name: "Test Player".to_string(),
+            version: "test".to_string(),
+            udp_port: 0,
+            candidates: None,
+            public_key: None,
+        }
+    }
+
+    #[test]
+    fn pre_auth_rejects_control_messages_before_join_request() {
+        let rejected = [
+            ControlMessage::InputEvent {
+                event: InputMsg::KeyPress {
+                    vk_code: 65,
+                    scan_code: 30,
+                    pressed: true,
+                    is_extended: false,
+                },
+            },
+            ControlMessage::BitrateReport {
+                recv_kbps: 1000,
+                packet_loss_percent: 0.0,
+                rtt_ms: 1,
+            },
+            ControlMessage::PairingCode {
+                hmac: "anything".to_string(),
+            },
+            ControlMessage::RequestKeyframe,
+            ControlMessage::ClipboardSync {
+                text: "pasted".to_string(),
+            },
+            ControlMessage::FileStart {
+                name: "evil.txt".to_string(),
+                size: 1,
+            },
+            ControlMessage::ListHostProcesses,
+            ControlMessage::KillHostProcess { pid: 1234 },
+            ControlMessage::SwitchHostMonitor { display_handle: 1 },
+            ControlMessage::BrowseDirectoryRequest {
+                path: "/".to_string(),
+            },
+            ControlMessage::ShellInput {
+                text: "whoami\n".to_string(),
+            },
+        ];
+        for msg in &rejected {
+            assert!(
+                should_reject_pre_auth("", msg),
+                "expected pre-auth rejection for {msg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_auth_allows_join_request_and_disconnect() {
+        assert!(!should_reject_pre_auth("", &join_request()));
+        assert!(!should_reject_pre_auth(
+            "",
+            &ControlMessage::Disconnect {
+                reason: "bye".to_string()
+            }
+        ));
+    }
+
+    #[test]
+    fn authenticated_session_allows_control_messages() {
+        let msg = ControlMessage::InputEvent {
+            event: InputMsg::MouseMove {
+                x: 0.5,
+                y: 0.5,
+                viewport_w: 1920,
+                viewport_h: 1080,
+                display_id: None,
+            },
+        };
+        assert!(!should_reject_pre_auth("session-1", &msg));
+        assert!(!should_reject_pre_auth("session-1", &join_request()));
+    }
+
+    fn test_state() -> Arc<AppState> {
+        let (shutdown_tx, _) = tokio::sync::broadcast::channel(1);
+        #[cfg(feature = "host")]
+        let (_event_tx, event_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::host_session::HostEvent>();
+        Arc::new(AppState {
+            session_manager: Arc::new(tokio::sync::RwLock::new(
+                crate::network::session::SessionManager::new(),
+            )),
+            pairing_manager: Arc::new(tokio::sync::RwLock::new(crate::auth::PairingManager::new())),
+            shutdown_tx,
+            session_id: crate::logging::session_logger::SessionId::new(),
+            #[cfg(feature = "host")]
+            host_session: Arc::new(tokio::sync::Mutex::new(None)),
+            #[cfg(feature = "host")]
+            active_target: Arc::new(tokio::sync::Mutex::new(None)),
+            connection_mode: Arc::new(tokio::sync::Mutex::new(None)),
+            #[cfg(feature = "player")]
+            client_session: Arc::new(tokio::sync::Mutex::new(None)),
+            #[cfg(feature = "host")]
+            host_event_rx: Arc::new(tokio::sync::Mutex::new(event_rx)),
+            broadcast_cancel: Arc::new(tokio::sync::Mutex::new(None)),
+        })
+    }
+
+    /// Send `msg` as the first message on a fresh connection and assert the
+    /// listener replies `JoinRejected { "Authentication required" }` and returns.
+    async fn assert_pre_auth_rejected(msg: ControlMessage) {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let peer: SocketAddr = "127.0.0.1:12345".parse().expect("valid peer addr");
+        let server_task = tokio::spawn(handle_client(server, peer, test_state()));
+
+        let line = serde_json::to_string(&msg).expect("message serializes");
+        client
+            .write_all((line + "\n").as_bytes())
+            .await
+            .expect("write to server succeeds");
+
+        let mut lines = tokio::io::BufReader::new(&mut client).lines();
+        let reply_line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("timed out waiting for JoinRejected")
+            .expect("reading reply succeeds")
+            .expect("server replies before closing the connection");
+        let reply: ControlMessage =
+            serde_json::from_str(&reply_line).expect("reply is a ControlMessage");
+        assert!(
+            matches!(&reply, ControlMessage::JoinRejected { reason } if reason == "Authentication required"),
+            "expected JoinRejected(Authentication required), got {reply:?}"
+        );
+
+        let result = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server handler returns after rejecting pre-auth message");
+        assert!(result.expect("server task panicked").is_ok());
+    }
+
+    #[tokio::test]
+    async fn pre_auth_input_event_is_rejected() {
+        assert_pre_auth_rejected(ControlMessage::InputEvent {
+            event: InputMsg::MouseMove {
+                x: 0.5,
+                y: 0.5,
+                viewport_w: 1920,
+                viewport_h: 1080,
+                display_id: None,
+            },
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pre_auth_bitrate_report_is_rejected() {
+        assert_pre_auth_rejected(ControlMessage::BitrateReport {
+            recv_kbps: 1000,
+            packet_loss_percent: 0.0,
+            rtt_ms: 1,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pre_auth_disconnect_is_not_rejected() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let peer: SocketAddr = "127.0.0.1:12345".parse().expect("valid peer addr");
+        let server_task = tokio::spawn(handle_client(server, peer, test_state()));
+
+        let msg = ControlMessage::Disconnect {
+            reason: "bye".to_string(),
+        };
+        let line = serde_json::to_string(&msg).expect("message serializes");
+        client
+            .write_all((line + "\n").as_bytes())
+            .await
+            .expect("write to server succeeds");
+
+        // Disconnect is handled gracefully: handler returns without a JoinRejected.
+        let result = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server handler returns after Disconnect");
+        assert!(result.expect("server task panicked").is_ok());
+
+        let mut lines = tokio::io::BufReader::new(&mut client).lines();
+        let reply = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("timed out waiting for connection close")
+            .expect("reading reply succeeds");
+        assert_eq!(
+            reply, None,
+            "Disconnect must not produce a JoinRejected reply"
+        );
     }
 }

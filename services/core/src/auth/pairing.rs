@@ -233,3 +233,168 @@ impl PairingManager {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Compute the response a client with `code` would send for `challenge_b64`:
+    /// base64(HMAC-SHA256(key = code, data = challenge)).
+    fn client_response(code: &str, challenge_b64: &str) -> String {
+        let challenge = B64
+            .decode(challenge_b64)
+            .expect("challenge is valid base64");
+        let key = hmac::Key::new(hmac::HMAC_SHA256, code.as_bytes());
+        B64.encode(hmac::sign(&key, &challenge).as_ref())
+    }
+
+    fn manager_with_code(code: &str) -> PairingManager {
+        let mut manager = PairingManager::new();
+        manager.set_code(code.to_string());
+        manager
+    }
+
+    #[test]
+    fn generate_code_is_six_digits_and_valid() {
+        let mut manager = PairingManager::new();
+        let code = manager.generate_code();
+        assert_eq!(code.len(), 6);
+        assert!(code.bytes().all(|b| b.is_ascii_digit()));
+        assert!(manager.has_valid_code());
+        assert_eq!(manager.current_code(), Some(code));
+    }
+
+    #[test]
+    fn valid_hmac_verifies() {
+        let mut manager = manager_with_code("123456");
+        let challenge = manager.generate_challenge().expect("active code");
+        let response = client_response("123456", &challenge);
+        assert!(manager.verify_hmac(&response));
+    }
+
+    #[test]
+    fn valid_hmac_verifies_stateless() {
+        // The stateless pair is what listener.rs uses on JoinRequest.
+        let manager = manager_with_code("123456");
+        let challenge = manager.generate_challenge_stateless().expect("active code");
+        let response = client_response("123456", &challenge);
+        assert!(manager.verify_hmac_with_challenge(&challenge, &response));
+    }
+
+    #[test]
+    fn generated_challenge_decodes_to_32_bytes() {
+        let mut manager = manager_with_code("123456");
+        let challenge = manager.generate_challenge().expect("active code");
+        assert_eq!(B64.decode(&challenge).expect("valid base64").len(), 32);
+    }
+
+    #[test]
+    fn wrong_code_hmac_is_rejected() {
+        let mut manager = manager_with_code("123456");
+        let challenge = manager.generate_challenge().expect("active code");
+        let response = client_response("654321", &challenge);
+        assert!(!manager.verify_hmac(&response));
+    }
+
+    #[test]
+    fn wrong_code_hmac_is_rejected_stateless() {
+        let manager = manager_with_code("123456");
+        let challenge = manager.generate_challenge_stateless().expect("active code");
+        let response = client_response("654321", &challenge);
+        assert!(!manager.verify_hmac_with_challenge(&challenge, &response));
+    }
+
+    #[test]
+    fn challenge_is_single_use_after_success() {
+        let mut manager = manager_with_code("123456");
+        let challenge = manager.generate_challenge().expect("active code");
+        let response = client_response("123456", &challenge);
+        assert!(manager.verify_hmac(&response));
+        // Replay of the same response must fail: the challenge was consumed.
+        assert!(!manager.verify_hmac(&response));
+    }
+
+    #[test]
+    fn challenge_is_single_use_after_failure() {
+        let mut manager = manager_with_code("123456");
+        let challenge = manager.generate_challenge().expect("active code");
+        let wrong = client_response("000000", &challenge);
+        assert!(!manager.verify_hmac(&wrong));
+        // Even the correct response is rejected now that the challenge is gone.
+        let correct = client_response("123456", &challenge);
+        assert!(!manager.verify_hmac(&correct));
+    }
+
+    #[test]
+    fn verify_without_active_session_fails() {
+        let mut manager = PairingManager::new();
+        assert!(manager.generate_challenge().is_none());
+        assert!(manager.generate_challenge_stateless().is_none());
+        assert!(!manager.verify_hmac("anything"));
+        assert!(!manager.verify_hmac_with_challenge("anything", "anything"));
+    }
+
+    #[test]
+    fn verify_without_challenge_fails_even_with_code() {
+        let mut manager = manager_with_code("123456");
+        // No generate_challenge call: there is nothing to verify against.
+        let response = client_response("123456", &B64.encode([0u8; CHALLENGE_LEN]));
+        assert!(!manager.verify_hmac(&response));
+    }
+
+    #[test]
+    fn invalid_base64_response_is_rejected() {
+        let mut manager = manager_with_code("123456");
+        let _challenge = manager.generate_challenge().expect("active code");
+        assert!(!manager.verify_hmac("not!base64"));
+    }
+
+    #[test]
+    fn invalid_base64_inputs_are_rejected_stateless() {
+        let manager = manager_with_code("123456");
+        let challenge = manager.generate_challenge_stateless().expect("active code");
+        assert!(!manager.verify_hmac_with_challenge("not!base64", &challenge));
+        assert!(!manager.verify_hmac_with_challenge(&challenge, "not!base64"));
+    }
+
+    #[test]
+    fn expired_generated_code_is_rejected() {
+        let mut manager = PairingManager::new();
+        let code = manager.generate_code();
+        let challenge = manager.generate_challenge().expect("active code");
+        let Some(past) = Instant::now().checked_sub(Duration::from_secs(CODE_EXPIRY_SECS + 1))
+        else {
+            return;
+        };
+        manager.issued_at = Some(past);
+        assert!(!manager.has_valid_code());
+        let response = client_response(&code, &challenge);
+        assert!(!manager.verify_hmac(&response));
+    }
+
+    #[test]
+    fn custom_code_does_not_expire() {
+        let mut manager = manager_with_code("123456");
+        let challenge = manager.generate_challenge().expect("active code");
+        let Some(past) = Instant::now().checked_sub(Duration::from_secs(CODE_EXPIRY_SECS + 1))
+        else {
+            return;
+        };
+        manager.issued_at = Some(past);
+        assert!(manager.has_valid_code());
+        let response = client_response("123456", &challenge);
+        assert!(manager.verify_hmac(&response));
+    }
+
+    #[test]
+    fn invalidate_clears_code_and_challenge() {
+        let mut manager = manager_with_code("123456");
+        let challenge = manager.generate_challenge().expect("active code");
+        manager.invalidate();
+        assert!(!manager.has_valid_code());
+        assert_eq!(manager.current_code(), None);
+        let response = client_response("123456", &challenge);
+        assert!(!manager.verify_hmac(&response));
+        assert!(!manager.verify_hmac_with_challenge(&challenge, &response));
+    }
+}
