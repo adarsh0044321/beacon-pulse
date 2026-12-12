@@ -8,6 +8,7 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{error, info, warn};
 
 use super::ControlMessage;
+use base64::Engine;
 
 pub static CURSOR_CHANNEL: Lazy<tokio::sync::broadcast::Sender<ControlMessage>> = Lazy::new(|| {
     let (tx, _) = tokio::sync::broadcast::channel(16);
@@ -189,6 +190,9 @@ where
     let mut registered_display_name = "Player".to_string();
     let mut registered_candidates: Option<Vec<super::Candidate>> = None;
     let mut registered_peer_public_key: Option<String> = None;
+    // Codec the client advertised support for (via JoinRequest.compression).
+    // When set, the host compresses download chunks and directory listings.
+    let mut session_compression: Option<super::compression::CompressionCodec> = None;
     let mut session_cipher: Option<Arc<super::crypto::SessionCipher>> = None;
     let mut shell_stdin_tx: Option<tokio::sync::mpsc::Sender<String>> = None;
     let mut shell_kill_tx: Option<tokio::sync::oneshot::Sender<()>> = None;
@@ -242,11 +246,14 @@ where
                     udp_port,
                     candidates,
                     public_key,
+                    compression,
                 } => {
                     registered_udp_port = udp_port;
                     registered_display_name = display_name.clone();
                     registered_candidates = candidates;
                     registered_peer_public_key = public_key;
+                    session_compression = compression
+                        .and_then(|c| super::compression::CompressionCodec::parse(&c));
 
 
 
@@ -685,16 +692,18 @@ where
                     }
                 }
 
-                ControlMessage::FileChunk { data } => {
+                ControlMessage::FileChunk { data, codec } => {
                     if let Some((ref name, ref mut file)) = current_file {
-                        use base64::prelude::*;
-                        if let Ok(bytes) = BASE64_STANDARD.decode(&data) {
-                            use std::io::Write;
-                            if let Err(e) = file.write_all(&bytes) {
-                                error!("Failed to write chunk to file {}: {}", name, e);
+                        match super::compression::decode_payload(&data, codec.as_deref()) {
+                            Ok(bytes) => {
+                                use std::io::Write;
+                                if let Err(e) = file.write_all(&bytes) {
+                                    error!("Failed to write chunk to file {}: {}", name, e);
+                                }
                             }
-                        } else {
-                            error!("Failed to decode base64 chunk for {}", name);
+                            Err(e) => {
+                                error!("Failed to decode chunk for {}: {}", name, e);
+                            }
                         }
                     } else {
                         warn!("Received FileChunk but no file was started");
@@ -881,7 +890,24 @@ where
                         entries,
                         error: err_str,
                     };
-                    if let Ok(json) = serde_json::to_string(&response) {
+                    // When the client advertised a codec, send the listing
+                    // as a compressed payload instead.
+                    let json = match serde_json::to_string(&response) {
+                        Ok(json) => json,
+                        Err(_) => return Ok(()),
+                    };
+                    let response_msg = match session_compression {
+                        Some(codec) => {
+                            let compressed = super::compression::compress(json.as_bytes(), codec);
+                            let data = base64::engine::general_purpose::STANDARD.encode(&compressed);
+                            ControlMessage::BrowseDirectoryResponseCompressed {
+                                data,
+                                codec: codec.as_str().to_string(),
+                            }
+                        }
+                        None => response,
+                    };
+                    if let Ok(json) = serde_json::to_string(&response_msg) {
                         let mut w = writer_shared.lock().await;
                         let _ = w.write_all((json + "\n").as_bytes()).await;
                     }
@@ -985,9 +1011,19 @@ where
                                                 match file.read(&mut buffer) {
                                                     Ok(0) => break,
                                                     Ok(n) => {
-                                                        let b64_chunk = BASE64_STANDARD.encode(&buffer[..n]);
+                                                        let (b64_chunk, codec_field) =
+                                                            match session_compression {
+                                                                Some(codec) => {
+                                                                    super::compression::encode_payload(&buffer[..n], Some(codec))
+                                                                }
+                                                                None => (
+                                                                    BASE64_STANDARD.encode(&buffer[..n]).to_string(),
+                                                                    None,
+                                                                ),
+                                                            };
                                                         let chunk_msg = ControlMessage::DownloadFileChunk {
                                                             data: b64_chunk,
+                                                            codec: codec_field,
                                                         };
                                                         if let Ok(json_chunk) = serde_json::to_string(&chunk_msg) {
                                                             let mut w = writer_clone.lock().await;

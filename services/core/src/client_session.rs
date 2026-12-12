@@ -342,6 +342,7 @@ pub async fn start(
         udp_port: actual_udp_port,
         candidates: join_candidates,
         public_key: join_pub_key,
+        compression: Some("zstd".to_string()),
     };
     let req_json = serde_json::to_string(&req)? + "\n";
     writer.write_all(req_json.as_bytes()).await?;
@@ -534,11 +535,38 @@ pub async fn start(
                                     ControlMessage::BrowseDirectoryResponse { path, entries, error } => {
                                         let _ = fwd_event_tx_loop.send(ClientEvent::HostDirectoryList { path, entries, error });
                                     }
+                                    ControlMessage::BrowseDirectoryResponseCompressed { data, codec } => {
+                                        // Decompress the listing payload and
+                                        // forward it in the usual shape.
+                                        match crate::network::compression::decode_payload(&data, Some(&codec)) {
+                                            Ok(raw) => {
+                                                if let Ok(ControlMessage::BrowseDirectoryResponse { path, entries, error }) =
+                                                    serde_json::from_slice::<ControlMessage>(&raw)
+                                                {
+                                                    let _ = fwd_event_tx_loop.send(ClientEvent::HostDirectoryList { path, entries, error });
+                                                }
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!(error = %e, "Failed to decode compressed directory listing");
+                                            }
+                                        }
+                                    }
                                     ControlMessage::DownloadFileStart { name, size } => {
                                         let _ = fwd_event_tx_loop.send(ClientEvent::FileDownloadStart { name, size });
                                     }
-                                    ControlMessage::DownloadFileChunk { data } => {
-                                        let _ = fwd_event_tx_loop.send(ClientEvent::FileDownloadChunk { data });
+                                    ControlMessage::DownloadFileChunk { data, codec } => {
+                                        // Decode (and if needed decompress) the chunk,
+                                        // then forward the raw bytes base64-encoded
+                                        // so downstream consumers are unchanged.
+                                        match crate::network::compression::decode_payload(&data, codec.as_deref()) {
+                                            Ok(bytes) => {
+                                                let fwd = B64.encode(&bytes);
+                                                let _ = fwd_event_tx_loop.send(ClientEvent::FileDownloadChunk { data: fwd });
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!(error = %e, "Failed to decode download chunk");
+                                            }
+                                        }
                                     }
                                     ControlMessage::DownloadFileEnd => {
                                         let _ = fwd_event_tx_loop.send(ClientEvent::FileDownloadEnd);

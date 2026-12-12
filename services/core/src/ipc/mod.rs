@@ -1624,8 +1624,8 @@ async fn dispatch_cmd(
         UiCommand::SendFileChunk { data } => {
             let cs = state.client_session.lock().await;
             if let Some(ref handle) = *cs {
-                if let Err(e) =
-                    handle.send_input(crate::network::ControlMessage::FileChunk { data })
+                if let Err(e) = handle
+                    .send_input(crate::network::ControlMessage::FileChunk { data, codec: None })
                 {
                     error!(error = %e, "Failed to send FileChunk to host");
                     return ServiceEvent::Error {

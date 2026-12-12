@@ -1,4 +1,5 @@
 pub mod broadcast;
+pub mod compression;
 pub mod crypto;
 pub mod discovery;
 #[cfg(feature = "host")]
@@ -53,6 +54,10 @@ pub enum ControlMessage {
         candidates: Option<Vec<Candidate>>,
         #[serde(default)]
         public_key: Option<String>,
+        /// Optional codec capability advertisement from the client
+        /// ("zstd" or "lz4"). Older clients omit this field.
+        #[serde(default)]
+        compression: Option<String>,
     },
 
     PairingCode {
@@ -78,6 +83,9 @@ pub enum ControlMessage {
     },
     FileChunk {
         data: String,
+        /// Optional codec ("zstd"/"lz4") when the payload is compressed
+        #[serde(default)]
+        codec: Option<String>,
     },
     FileEnd,
     ListHostProcesses,
@@ -153,12 +161,21 @@ pub enum ControlMessage {
         entries: Vec<FileEntry>,
         error: Option<String>,
     },
+    /// Compressed form of `BrowseDirectoryResponse`. `data` is the base64
+    /// encoding of the zstd/lz4-compressed JSON payload.
+    BrowseDirectoryResponseCompressed {
+        data: String,
+        codec: String,
+    },
     DownloadFileStart {
         name: String,
         size: u64,
     },
     DownloadFileChunk {
         data: String,
+        /// Optional codec ("zstd"/"lz4") when the payload is compressed
+        #[serde(default)]
+        codec: Option<String>,
     },
     DownloadFileEnd,
     FileActionResponse {
@@ -303,4 +320,56 @@ pub fn create_dual_stack_udp_socket(port: u16) -> std::io::Result<std::net::UdpS
     socket.bind(&ipv4_addr.into())?;
     let std_sock: std::net::UdpSocket = socket.into();
     Ok(std_sock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_request_without_compression_is_backward_compatible() {
+        let json = r#"{"type":"join_request","client_id":"c","display_name":"d","version":"1","udp_port":1}"#;
+        let msg: ControlMessage = serde_json::from_str(json).expect("deserializable");
+        match msg {
+            ControlMessage::JoinRequest { compression, .. } => assert!(compression.is_none()),
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn file_chunk_without_codec_is_backward_compatible() {
+        let json = r#"{"type":"file_chunk","data":"aGk="}"#;
+        let msg: ControlMessage = serde_json::from_str(json).expect("deserializable");
+        match msg {
+            ControlMessage::FileChunk { data, codec } => {
+                assert_eq!(data, "aGk=");
+                assert!(codec.is_none());
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn file_chunk_with_codec_roundtrips_through_decode_payload() {
+        let payload: Vec<u8> = "beacon pulse log line\n".repeat(50).into_bytes();
+        let (encoded, codec) = crate::network::compression::encode_payload(
+            &payload,
+            Some(crate::network::compression::CompressionCodec::Zstd),
+        );
+        let msg = ControlMessage::FileChunk {
+            data: encoded.clone(),
+            codec: codec.clone(),
+        };
+        let json = serde_json::to_string(&msg).expect("serializable");
+        let back: ControlMessage = serde_json::from_str(&json).expect("deserializable");
+        match back {
+            ControlMessage::FileChunk { data, codec } => {
+                assert_eq!(codec.as_deref(), Some("zstd"));
+                let bytes = crate::network::compression::decode_payload(&data, codec.as_deref())
+                    .expect("decodable");
+                assert_eq!(bytes, payload);
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
 }
