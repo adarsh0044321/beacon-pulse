@@ -16,8 +16,8 @@
 //! Emits CaptureEvent notifications so the IPC layer can inform the UI.
 
 use super::{
-    compatibility::preferred_backend, dda::DdaCapture, wgc::WgcCapture, AppKind, CaptureBackend,
-    CaptureEvent, CapturedFrame, WindowCapture, WindowInfo,
+    compatibility::preferred_backend, dda::DdaCapture, wayland::WaylandCapture, wgc::WgcCapture,
+    AppKind, CaptureBackend, CaptureEvent, CapturedFrame, WindowCapture, WindowInfo,
 };
 use crate::capture::window_list::{is_window_valid, list_visible_windows};
 #[cfg(windows)]
@@ -123,7 +123,28 @@ impl CaptureManager {
             Ok(wins) => wins.into_iter().find(|w| w.hwnd == hwnd),
             Err(_) => None,
         };
-        found.ok_or_else(|| anyhow!("Window hwnd {} not found or invisible", hwnd))
+        if let Some(info) = found {
+            return Ok(info);
+        }
+        // On non-Windows hosts there is no OS window enumeration (e.g. Wayland
+        // sources are picked inside the xdg-desktop-portal dialog). Provide a
+        // placeholder; capture backends select the real source themselves.
+        #[cfg(not(windows))]
+        {
+            Ok(WindowInfo {
+                hwnd,
+                title: format!("Window {}", hwnd),
+                process_name: String::new(),
+                process_id: 0,
+                width: 1920,
+                height: 1080,
+                is_minimized: false,
+                app_kind: AppKind::Unknown,
+                suspends_render_when_minimized: false,
+            })
+        }
+        #[cfg(windows)]
+        Err(anyhow!("Window hwnd {} not found or invisible", hwnd))
     }
 
     fn get_display_info(&self, hmonitor: isize) -> Result<WindowInfo> {
@@ -731,6 +752,7 @@ impl CaptureManager {
             CaptureBackend::DDA | CaptureBackend::DXShared | CaptureBackend::PrintWindow => {
                 Box::new(DdaCapture::new())
             }
+            CaptureBackend::WaylandPipeWire => Box::new(WaylandCapture::new()),
         };
         new_backend.set_scale(self.current_scale);
 
@@ -757,12 +779,18 @@ impl CaptureManager {
     }
 
     fn try_next_fallback_idx(&mut self, idx: usize, failed: CaptureBackend) {
-        let fallback_chain = [
+        let mut fallback_chain = vec![
             CaptureBackend::WGC,
             CaptureBackend::DDA,
             CaptureBackend::DXShared,
             CaptureBackend::PrintWindow,
         ];
+        // On Wayland desktops prefer the portal/PipeWire backend before any
+        // X11-oriented fallbacks when recovering capture.
+        #[cfg(target_os = "linux")]
+        if super::wayland::is_wayland() {
+            fallback_chain.insert(0, CaptureBackend::WaylandPipeWire);
+        }
         let start_idx = fallback_chain
             .iter()
             .position(|b| *b == failed)
@@ -775,6 +803,7 @@ impl CaptureManager {
             let target = active.target.clone();
             let mut nb: Box<dyn WindowCapture> = match backend {
                 CaptureBackend::WGC => Box::new(WgcCapture::new()),
+                CaptureBackend::WaylandPipeWire => Box::new(WaylandCapture::new()),
                 _ => Box::new(DdaCapture::new()),
             };
             nb.set_scale(self.current_scale);
@@ -820,14 +849,20 @@ impl CaptureManager {
         allow_gpu: bool,
     ) -> Result<Box<dyn WindowCapture>> {
         let preferred = preferred_backend(&info.app_kind, info.is_minimized);
-        let backends: &[CaptureBackend] = &[
+        let mut backends: Vec<CaptureBackend> = vec![
             preferred,
             CaptureBackend::WGC,
             CaptureBackend::DDA,
             CaptureBackend::PrintWindow,
         ];
+        // On Wayland desktops, native portal/PipeWire capture comes first;
+        // X11-oriented backends remain as fallbacks.
+        #[cfg(target_os = "linux")]
+        if super::wayland::is_wayland() {
+            backends.insert(0, CaptureBackend::WaylandPipeWire);
+        }
 
-        for &backend in backends {
+        for backend in backends {
             let mut capture: Box<dyn WindowCapture> = match backend {
                 CaptureBackend::WGC => {
                     let cap = WgcCapture::new();
@@ -843,6 +878,7 @@ impl CaptureManager {
                     };
                     Box::new(cap)
                 }
+                CaptureBackend::WaylandPipeWire => Box::new(WaylandCapture::new()),
                 _ => Box::new(DdaCapture::new()),
             };
             match capture.start(target.clone()) {

@@ -148,8 +148,13 @@ pub fn is_window_valid(hwnd: isize) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::IsWindow;
         IsWindow(HWND(hwnd as *mut _)).as_bool()
     }
+    // No OS window registry on non-Windows hosts (e.g. Wayland sources are
+    // chosen in the portal); let capture backends decide what to capture.
     #[cfg(not(windows))]
-    false
+    {
+        let _ = hwnd;
+        true
+    }
 }
 
 #[allow(dead_code)]

@@ -100,6 +100,7 @@ pub fn run(duration_secs: u64) -> Result<()> {
             crate::capture::CaptureBackend::DDA => BackendId::DDA,
             crate::capture::CaptureBackend::DXShared => BackendId::DXShared,
             crate::capture::CaptureBackend::PrintWindow => BackendId::PrintWindow,
+            crate::capture::CaptureBackend::WaylandPipeWire => BackendId::WaylandPipeWire,
         };
         frame_id += 1;
 

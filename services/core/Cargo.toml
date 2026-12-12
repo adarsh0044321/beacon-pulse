@@ -21,6 +21,8 @@ path = "src/bin/player.rs"
 default = ["host", "player"]
 host = []
 player = []
+# Linux Wayland screen capture via xdg-desktop-portal ScreenCast + PipeWire
+wayland-pipewire = ["dep:pipewire", "dep:ashpd"]
 
 [dependencies]
 beacon-pulse-shared = { path = "../../shared" }
@@ -78,6 +80,13 @@ opus-rs = "0.1.23"
 # Synchronization primitives
 parking_lot = "0.12"
 atomic = "0.6"
+
+# Linux Wayland capture (xdg-desktop-portal + PipeWire); enabled by the
+# `wayland-pipewire` feature. Requires system libpipewire-0.3 / libspa-0.2 dev
+# packages when building with the feature on Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+pipewire = { version = "0.10", optional = true }
+ashpd = { version = "0.14", features = ["screencast"], optional = true }
 
 # Windows API bindings
 [target.'cfg(windows)'.dependencies]

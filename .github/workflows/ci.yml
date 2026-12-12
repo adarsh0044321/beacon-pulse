@@ -32,6 +32,8 @@ jobs:
       run: |
         sudo apt-get update
         sudo apt-get install -y libasound2-dev pkg-config
+        # Wayland/PipeWire screen capture (`wayland-pipewire` feature, used by `--all-features` checks)
+        sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libclang-dev
     
     - name: Set up Rust
       uses: dtolnay/rust-toolchain@stable

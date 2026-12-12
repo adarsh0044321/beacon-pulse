@@ -1919,6 +1919,7 @@ fn host_event_to_service(ev: host_session::HostEvent) -> ServiceEvent {
                 "DDA" => crate::capture::CaptureBackend::DDA,
                 "DXShared" => crate::capture::CaptureBackend::DXShared,
                 "PrintWindow" => crate::capture::CaptureBackend::PrintWindow,
+                "WaylandPipeWire" => crate::capture::CaptureBackend::WaylandPipeWire,
                 _ => crate::capture::CaptureBackend::PrintWindow, // safe fallback
             };
             ServiceEvent::CaptureBackendSwitched {
