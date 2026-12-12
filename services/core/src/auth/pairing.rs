@@ -233,3 +233,59 @@ impl PairingManager {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn response_for(code: &str, challenge_b64: &str) -> String {
+        let challenge = B64.decode(challenge_b64).unwrap();
+        let key = hmac::Key::new(hmac::HMAC_SHA256, code.as_bytes());
+        B64.encode(hmac::sign(&key, &challenge).as_ref())
+    }
+
+    #[test]
+    fn valid_hmac_verifies_against_the_issued_challenge() {
+        let mut pm = PairingManager::new();
+        pm.set_code("123456".to_string());
+        let challenge = pm.generate_challenge().expect("challenge issued");
+        assert!(pm.verify_hmac(&response_for("123456", &challenge)));
+    }
+
+    #[test]
+    fn wrong_code_hmac_is_rejected() {
+        let mut pm = PairingManager::new();
+        pm.set_code("123456".to_string());
+        let challenge = pm.generate_challenge().expect("challenge issued");
+        assert!(!pm.verify_hmac(&response_for("654321", &challenge)));
+    }
+
+    #[test]
+    fn challenge_is_single_use_even_after_a_failed_attempt() {
+        let mut pm = PairingManager::new();
+        pm.set_code("123456".to_string());
+        let challenge = pm.generate_challenge().expect("challenge issued");
+        let good = response_for("123456", &challenge);
+        assert!(!pm.verify_hmac(&response_for("654321", &challenge)));
+        assert!(
+            !pm.verify_hmac(&good),
+            "a valid response must not verify twice"
+        );
+    }
+
+    #[test]
+    fn verify_without_active_session_fails() {
+        let mut pm = PairingManager::new();
+        assert!(pm.generate_challenge().is_none());
+        assert!(!pm.verify_hmac("AAAA"));
+    }
+
+    #[test]
+    fn stateless_challenge_round_trips() {
+        let mut pm = PairingManager::new();
+        pm.set_code("123456".to_string());
+        let challenge = pm.generate_challenge_stateless().expect("challenge issued");
+        assert!(pm.verify_hmac_with_challenge(&challenge, &response_for("123456", &challenge)));
+        assert!(!pm.verify_hmac_with_challenge(&challenge, &response_for("654321", &challenge)));
+    }
+}

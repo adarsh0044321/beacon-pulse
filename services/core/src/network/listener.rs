@@ -52,6 +52,15 @@ fn generate_tls_config() -> Result<rustls::ServerConfig> {
 
 /// Listens for incoming client TCP connections on control_port.
 /// Each accepted connection runs its own task with the full auth + session lifecycle.
+/// Whether a control message may arrive before the session is authenticated:
+/// the handshake itself and a disconnect that ends the attempt.
+fn allowed_before_auth(msg: &ControlMessage) -> bool {
+    matches!(
+        msg,
+        ControlMessage::JoinRequest { .. } | ControlMessage::Disconnect { .. }
+    )
+}
+
 pub async fn run(state: Arc<AppState>, control_port: u16) -> Result<()> {
     let addr = format!("0.0.0.0:{}", control_port);
     let listener = TcpListener::bind(&addr).await?;
@@ -214,12 +223,7 @@ where
                 }
             };
             let msg: ControlMessage = serde_json::from_str(&line)?;
-            if session_id.is_empty()
-                && !matches!(
-                    msg,
-                    ControlMessage::JoinRequest { .. } | ControlMessage::Disconnect { .. }
-                )
-            {
+            if session_id.is_empty() && !allowed_before_auth(&msg) {
                 warn!(peer = %peer_addr, "Rejected unauthenticated ControlMessage before JoinRequest");
                 let reject = ControlMessage::JoinRejected {
                     reason: "Authentication required".to_string(),
@@ -1228,5 +1232,34 @@ async fn deregister_client(state: &AppState, session_id: &str) {
     if let Some(ref handle) = *hs {
         handle.remove_client(session_id);
         info!(session_id = %session_id, "Client deregistered from streamer");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_join_and_disconnect_may_arrive_before_auth() {
+        assert!(allowed_before_auth(&ControlMessage::JoinRequest {
+            client_id: "c1".to_string(),
+            display_name: "Tester".to_string(),
+            version: "test".to_string(),
+            udp_port: 45102,
+            candidates: None,
+            public_key: None,
+        }));
+        assert!(allowed_before_auth(&ControlMessage::Disconnect {
+            reason: "bye".to_string()
+        }));
+        assert!(!allowed_before_auth(&ControlMessage::BitrateReport {
+            recv_kbps: 1,
+            packet_loss_percent: 0.0,
+            rtt_ms: 1,
+        }));
+        assert!(!allowed_before_auth(&ControlMessage::RequestKeyframe));
+        assert!(!allowed_before_auth(&ControlMessage::PairingCode {
+            hmac: "AAAA".to_string()
+        }));
     }
 }
